@@ -64,13 +64,13 @@ jobs:
         with:
           go-version: ${{ steps.go.outputs.version }}
           cache: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 10.30.0
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
           package-manager-cache: false
-      - name: install pnpm
-        shell: pwsh
-        run: npm install -g pnpm@10.30.0
       - name: resolve version and verify tag
         id: meta
         shell: pwsh
@@ -224,23 +224,24 @@ jobs:
           if ($tags -contains $tag) { throw "a release for $tag already exists (draft or published)" }
 
           $sums = (Get-Content -Raw artifacts\SHA256SUMS.txt).Trim()
-          $notes = @"
-## ModAVD-NuxtUI $tag
-
-ModAVD 管理器 Nuxt UI v4 + Windows 无边框 WebView2 发行版。
-
-### 资产说明
-- ``ModAVD.exe``：图形界面管理器（已内嵌 Nuxt UI v4 独立前端与无边框 WebView2 宿主，外链自动走系统默认浏览器）
-- ``modavd.exe``：对应版本的命令行与 MCP 工具（部署时放到根目录 ``tools\modavd.exe``）
-- ``$zip``：完整独立包（含 ``ModAVD.exe``、``tools/modavd.exe``、``LICENSE``、``NOTICE``、``modavd-manager.json``）
-- ``SHA256SUMS.txt``：全部产物 SHA-256 校验和
-
-### SHA-256
-``````text
-$sums
-``````
-"@
-          [System.IO.File]::WriteAllText('release-notes.md', $notes, [System.Text.UTF8Encoding]::new($false))
+          $noteLines = @(
+            "## ModAVD-NuxtUI $tag",
+            "",
+            "ModAVD 管理器 Nuxt UI v4 + Windows 无边框 WebView2 发行版。",
+            "",
+            "### 资产说明",
+            '- `ModAVD.exe`：图形界面管理器（已内嵌 Nuxt UI v4 独立前端与无边框 WebView2 宿主，外链自动走系统默认浏览器）',
+            '- `modavd.exe`：对应版本的命令行与 MCP 工具（部署时放到根目录 `tools\modavd.exe`）',
+            "- ``$zip``：完整独立包（含 ``ModAVD.exe``、``tools/modavd.exe``、``LICENSE``、``NOTICE``、``modavd-manager.json``）",
+            '- `SHA256SUMS.txt`：全部产物 SHA-256 校验和',
+            "",
+            "### SHA-256",
+            '```text',
+            $sums,
+            '```',
+            ""
+          )
+          [System.IO.File]::WriteAllText('release-notes.md', ($noteLines -join "`n"), [System.Text.UTF8Encoding]::new($false))
 
           $args = @('release', 'create', $tag, '--title', "ModAVD-NuxtUI $tag", '--notes-file', 'release-notes.md')
           if ($env:EVENT_NAME -eq 'push') {
