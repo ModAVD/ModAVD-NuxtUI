@@ -73,6 +73,13 @@ try {
     if ($Go) { $buildArgs += @('-Go', $Go) }
     pwsh @buildArgs
     if ($LASTEXITCODE -ne 0) { throw "build.ps1 failed ($LASTEXITCODE)" }
+
+    $guiSrc = Join-Path $Out 'ModAVD.exe'
+    $guiDst = Join-Path $Out 'ModAVD-NuxtUI(beta).exe'
+    if (Test-Path -LiteralPath $guiDst) { Remove-Item -LiteralPath $guiDst -Force }
+    Move-Item -LiteralPath $guiSrc -Destination $guiDst -Force
+    $guiHash = (Get-FileHash -LiteralPath $guiDst -Algorithm SHA256).Hash.ToLowerInvariant()
+    Write-Host ("{0}  {1} bytes  sha256 {2}" -f $guiDst, (Get-Item -LiteralPath $guiDst).Length, $guiHash)
 } finally {
     # Always restore original internal/ui/web contents.
     if (Test-Path -LiteralPath $backupDir) {

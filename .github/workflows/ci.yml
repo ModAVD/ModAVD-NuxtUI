@@ -84,18 +84,18 @@ jobs:
         run: |
           pwsh -NoProfile -File build-nuxtui.ps1 -SkipFrontend -Out out
           if ($LASTEXITCODE -ne 0) { throw 'build-nuxtui.ps1 failed' }
-          & out\ModAVD.exe __version
-          if ($LASTEXITCODE -ne 0) { throw 'ModAVD.exe __version failed' }
+          & 'out\ModAVD-NuxtUI(beta).exe' __version
+          if ($LASTEXITCODE -ne 0) { throw 'ModAVD-NuxtUI(beta).exe __version failed' }
           & out\tools\modavd.exe version --json
           if ($LASTEXITCODE -ne 0) { throw 'modavd.exe version failed' }
           Get-FileHash out\tools\modavd.exe -Algorithm SHA256
-          Get-FileHash out\ModAVD.exe -Algorithm SHA256
+          Get-FileHash -LiteralPath 'out\ModAVD-NuxtUI(beta).exe' -Algorithm SHA256
       - name: stage CI exe artifacts
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force ci-artifacts\tools | Out-Null
-          Copy-Item out\ModAVD.exe ci-artifacts\ModAVD.exe
-          Copy-Item out\tools\modavd.exe ci-artifacts\tools\modavd.exe
+          Copy-Item -LiteralPath 'out\ModAVD-NuxtUI(beta).exe' -Destination 'ci-artifacts\ModAVD-NuxtUI(beta).exe'
+          Copy-Item -LiteralPath 'out\tools\modavd.exe' -Destination 'ci-artifacts\tools\modavd.exe'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: modavd-nuxtui-win-x64

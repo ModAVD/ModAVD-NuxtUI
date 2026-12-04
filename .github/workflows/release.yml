@@ -135,29 +135,29 @@ jobs:
           VERSION: ${{ steps.meta.outputs.version }}
         run: |
           $version = $env:VERSION
+          $guiExe = 'ModAVD-NuxtUI(beta).exe'
           pwsh -NoProfile -File build-nuxtui.ps1 -SkipFrontend -Out out
           if ($LASTEXITCODE -ne 0) { throw 'build-nuxtui.ps1 failed' }
 
           # Smoke-check both executables respond cleanly.
-          & out\ModAVD.exe __version
-          if ($LASTEXITCODE -ne 0) { throw 'ModAVD.exe __version failed' }
+          & (Join-Path 'out' $guiExe) __version
+          if ($LASTEXITCODE -ne 0) { throw "$guiExe __version failed" }
           & out\tools\modavd.exe version --json
           if ($LASTEXITCODE -ne 0) { throw 'modavd.exe version failed' }
 
           $zip = "ModAVD-NuxtUI-$version-win-x64.zip"
-          go run ./internal/tools/mkzip -dir out -version $version -out $zip
+          go run ./internal/tools/mkzip -dir out -version $version -gui-name $guiExe -out $zip
           if ($LASTEXITCODE -ne 0) { throw 'mkzip failed' }
 
           New-Item -ItemType Directory -Force artifacts | Out-Null
-          Copy-Item out\ModAVD.exe artifacts\ModAVD.exe
-          # Use a distinct filename on flat release assets because Windows & GitHub Releases treat ModAVD.exe/modavd.exe case-insensitively.
-          Copy-Item out\tools\modavd.exe artifacts\modavd-cli.exe
-          Copy-Item $zip "artifacts\$zip"
+          Copy-Item -LiteralPath (Join-Path 'out' $guiExe) -Destination (Join-Path 'artifacts' $guiExe)
+          Copy-Item -LiteralPath 'out\tools\modavd.exe' -Destination 'artifacts\modavd.exe'
+          Copy-Item -LiteralPath $zip -Destination (Join-Path 'artifacts' $zip)
 
           $sumLines = @(
-            ("{0}  ModAVD.exe" -f (Get-FileHash artifacts\ModAVD.exe -Algorithm SHA256).Hash.ToLowerInvariant()),
-            ("{0}  modavd-cli.exe" -f (Get-FileHash artifacts\modavd-cli.exe -Algorithm SHA256).Hash.ToLowerInvariant()),
-            ("{0}  $zip" -f (Get-FileHash "artifacts\$zip" -Algorithm SHA256).Hash.ToLowerInvariant())
+            ("{0}  $guiExe" -f (Get-FileHash -LiteralPath (Join-Path 'artifacts' $guiExe) -Algorithm SHA256).Hash.ToLowerInvariant()),
+            ("{0}  modavd.exe" -f (Get-FileHash -LiteralPath 'artifacts\modavd.exe' -Algorithm SHA256).Hash.ToLowerInvariant()),
+            ("{0}  $zip" -f (Get-FileHash -LiteralPath (Join-Path 'artifacts' $zip) -Algorithm SHA256).Hash.ToLowerInvariant())
           )
           $sumText = ($sumLines -join "`n") + "`n"
           [System.IO.File]::WriteAllText((Join-Path (Resolve-Path artifacts).Path 'SHA256SUMS.txt'), $sumText, [System.Text.UTF8Encoding]::new($false))
@@ -190,8 +190,9 @@ jobs:
           VERSION: ${{ needs.build.outputs.version }}
         run: |
           $version = $env:VERSION
+          $guiExe = 'ModAVD-NuxtUI(beta).exe'
           $zip = "ModAVD-NuxtUI-$version-win-x64.zip"
-          $expect = @('ModAVD.exe', 'modavd-cli.exe', $zip, 'SHA256SUMS.txt') | Sort-Object
+          $expect = @($guiExe, 'modavd.exe', $zip, 'SHA256SUMS.txt') | Sort-Object
           $have = Get-ChildItem artifacts -File | ForEach-Object Name | Sort-Object
           if (($have -join ',') -cne ($expect -join ',')) {
             throw "unexpected artifact files: $($have -join ',')"
@@ -200,8 +201,8 @@ jobs:
           foreach ($line in Get-Content artifacts\SHA256SUMS.txt) {
             if ($line -match '^([0-9a-f]{64})  (.+)$') { $sums[$Matches[2]] = $Matches[1] }
           }
-          foreach ($f in @('ModAVD.exe', 'modavd-cli.exe', $zip)) {
-            $got = (Get-FileHash "artifacts\$f" -Algorithm SHA256).Hash.ToLowerInvariant()
+          foreach ($f in @($guiExe, 'modavd.exe', $zip)) {
+            $got = (Get-FileHash -LiteralPath (Join-Path 'artifacts' $f) -Algorithm SHA256).Hash.ToLowerInvariant()
             if (-not $sums[$f] -or $got -ne $sums[$f]) { throw "checksum mismatch for $f" }
           }
       - name: publish github release
@@ -218,6 +219,7 @@ jobs:
         run: |
           $version = $env:VERSION
           $tag = $env:TAG
+          $guiExe = 'ModAVD-NuxtUI(beta).exe'
           $zip = "ModAVD-NuxtUI-$version-win-x64.zip"
 
           $tags = gh api "repos/$env:GH_REPO/releases?per_page=100" --paginate --jq '.[].tag_name'
@@ -231,9 +233,9 @@ jobs:
             "ModAVD 管理器 Nuxt UI v4 + Windows 无边框 WebView2 发行版。",
             "",
             "### 资产说明",
-            '- `ModAVD.exe`：图形界面管理器（已内嵌 Nuxt UI v4 独立前端与无边框 WebView2 宿主，外链自动走系统默认浏览器）',
-            '- `modavd-cli.exe`：对应版本的命令行与 MCP 工具（单独取用时部署到根目录 `tools\modavd.exe`）',
-            "- ``$zip``：完整独立包（含 ``ModAVD.exe``、``tools/modavd.exe``、``LICENSE``、``NOTICE``、``modavd-manager.json``）",
+            '- `ModAVD-NuxtUI(beta).exe`：图形界面管理器（已内嵌 Nuxt UI v4 独立前端与无边框 WebView2 宿主，外链自动走系统默认浏览器，可直接放到 ModAVD 根目录与原版并存）',
+            '- `modavd.exe`：对应版本的命令行与 MCP 工具（部署时放到根目录 `tools\modavd.exe`）',
+            "- ``$zip``：完整独立包（含 ``ModAVD-NuxtUI(beta).exe``、``tools/modavd.exe``、``LICENSE``、``NOTICE``、``modavd-manager.json``）",
             '- `SHA256SUMS.txt`：全部产物 SHA-256 校验和',
             "",
             "### SHA-256",
@@ -252,7 +254,12 @@ jobs:
           }
           if ($env:IS_DRAFT -eq 'true') { $args += '--draft' }
           if ($env:IS_PRERELEASE -eq 'true') { $args += '--prerelease' }
-          $args += @('artifacts\ModAVD.exe', 'artifacts\modavd-cli.exe', "artifacts\$zip", 'artifacts\SHA256SUMS.txt')
+          $args += @(
+            "artifacts\$guiExe#$guiExe",
+            'artifacts\modavd.exe',
+            "artifacts\$zip",
+            'artifacts\SHA256SUMS.txt'
+          )
 
           gh @args
           if ($LASTEXITCODE -ne 0) { throw 'gh release create failed' }

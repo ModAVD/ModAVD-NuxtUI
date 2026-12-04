@@ -49,6 +49,7 @@ func run() error {
 	version := flag.String("version", buildinfo.Version, "manager version")
 	out := flag.String("out", "", "zip path (default ModAVDManager-<version>-win-x64.zip)")
 	rev := flag.String("rev", "HEAD", "commit that LICENSE and NOTICE are taken from")
+	guiName := flag.String("gui-name", "ModAVD.exe", "GUI executable filename inside -dir and the zip")
 	flag.Parse()
 	if *out == "" {
 		*out = fmt.Sprintf("ModAVDManager-%s-win-x64.zip", *version)
@@ -56,7 +57,7 @@ func run() error {
 
 	data := map[string][]byte{}
 	for name, path := range map[string]string{
-		"ModAVD.exe":       filepath.Join(*dir, "ModAVD.exe"),
+		*guiName:           filepath.Join(*dir, *guiName),
 		"tools/modavd.exe": filepath.Join(*dir, "tools", "modavd.exe"),
 	} {
 		b, err := os.ReadFile(path)
