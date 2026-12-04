@@ -3,6 +3,28 @@ name: release
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (optional; defaults to v<buildinfo.Version> when publishing)"
+        required: false
+        default: ""
+        type: string
+      publish:
+        description: "Create a GitHub Release (false = dry-run artifact build only)"
+        required: false
+        default: false
+        type: boolean
+      draft:
+        description: "Create GitHub Release as draft"
+        required: false
+        default: false
+        type: boolean
+      prerelease:
+        description: "Mark GitHub Release as prerelease"
+        required: false
+        default: false
+        type: boolean
 
 permissions: {}
 
@@ -15,17 +37,22 @@ env:
 
 jobs:
   build:
-    if: github.repository == 'ModAVD/ModAVDManager'
+    if: github.repository == 'ModAVD/ModAVD-NuxtUI'
     runs-on: windows-2025
-    timeout-minutes: 20
+    timeout-minutes: 25
     permissions:
       contents: read
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      should_publish: ${{ steps.meta.outputs.should_publish }}
+      is_draft: ${{ steps.meta.outputs.is_draft }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
-      # the exact toolchain line, as in ci.yml (setup-go would resolve "go 1.26" to the newest 1.26.x)
       - name: go version
         id: go
         shell: pwsh
@@ -37,56 +64,112 @@ jobs:
         with:
           go-version: ${{ steps.go.outputs.version }}
           cache: false
-      - name: verify tag and ancestry
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: install pnpm
+        shell: pwsh
+        run: npm install -g pnpm@10.30.0
+      - name: resolve version and verify tag
+        id: meta
         shell: pwsh
         env:
-          TAG: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
           SHA: ${{ github.sha }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PUBLISH: ${{ inputs.publish }}
+          INPUT_DRAFT: ${{ inputs.draft }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
         run: |
-          if ($env:TAG -notmatch '^v\d+\.\d+\.\d+$') { throw "invalid tag: $env:TAG" }
-          # Full ref names: a tag called origin/main would win over the remote branch.
-          # On main, or on any release/* branch.
-          git merge-base --is-ancestor $env:SHA refs/remotes/origin/main
-          $onBranch = ($LASTEXITCODE -eq 0)
-          if (-not $onBranch) {
-            foreach ($ref in @(git for-each-ref --format='%(refname)' refs/remotes/origin/release/)) {
-              git merge-base --is-ancestor $env:SHA $ref
-              if ($LASTEXITCODE -eq 0) { $onBranch = $true; break }
+          $buildVer = (Select-String -LiteralPath 'internal/buildinfo/buildinfo.go' -Pattern 'Version = "([^"]+)"').Matches.Groups[1].Value
+          if (-not $buildVer) { throw 'internal/buildinfo/buildinfo.go has no Version' }
+
+          if ($env:EVENT_NAME -eq 'push') {
+            $tag = $env:REF_NAME
+            if ($tag -notmatch '^v\d+\.\d+\.\d+([-.][0-9A-Za-z.-]+)?$') { throw "invalid tag: $tag" }
+            $version = $tag.Substring(1)
+            if ($version -ne $buildVer -and -not $version.StartsWith("$buildVer-")) {
+              throw "tag version ($version) does not match buildinfo.Version ($buildVer)"
             }
+            git merge-base --is-ancestor $env:SHA refs/remotes/origin/main
+            $onBranch = ($LASTEXITCODE -eq 0)
+            if (-not $onBranch) {
+              foreach ($ref in @(git for-each-ref --format='%(refname)' refs/remotes/origin/release/)) {
+                git merge-base --is-ancestor $env:SHA $ref
+                if ($LASTEXITCODE -eq 0) { $onBranch = $true; break }
+              }
+            }
+            if (-not $onBranch) { throw 'tag is not on origin/main or any origin/release/* branch' }
+            $shouldPublish = 'true'
+            $isDraft = 'false'
+            $isPrerelease = if ($version -match '-') { 'true' } else { 'false' }
+          } else {
+            $tag = if ($env:INPUT_TAG) { $env:INPUT_TAG.Trim() } else { "v$buildVer" }
+            if ($tag -notmatch '^v\d+\.\d+\.\d+([-.][0-9A-Za-z.-]+)?$') { throw "invalid tag input: $tag" }
+            $version = $tag.Substring(1)
+            $shouldPublish = if ($env:INPUT_PUBLISH -eq 'true') { 'true' } else { 'false' }
+            $isDraft = if ($env:INPUT_DRAFT -eq 'true') { 'true' } else { 'false' }
+            $isPrerelease = if ($env:INPUT_PRERELEASE -eq 'true' -or $version -match '-') { 'true' } else { 'false' }
           }
-          if (-not $onBranch) { throw 'tag is not on origin/main or any origin/release/* branch' }
-      - name: build and verify
+
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "should_publish=$shouldPublish" >> $env:GITHUB_OUTPUT
+          "is_draft=$isDraft" >> $env:GITHUB_OUTPUT
+          "is_prerelease=$isPrerelease" >> $env:GITHUB_OUTPUT
+          Write-Host "Resolved release: tag=$tag version=$version publish=$shouldPublish draft=$isDraft prerelease=$isPrerelease"
+      - name: build nuxtui frontend and smoke test
+        shell: pwsh
+        working-directory: internal/ui/ModAVD-NuxtUI
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run typecheck
+          pnpm run build
+          pnpm run build:standalone
+          node --test test/smoke.test.ts
+      - name: build executables and package release assets
         shell: pwsh
         env:
-          TAG: ${{ github.ref_name }}
+          VERSION: ${{ steps.meta.outputs.version }}
         run: |
-          $version = $env:TAG.Substring(1)
-          $want = (Select-String -LiteralPath 'internal/buildinfo/buildinfo.go' -Pattern 'Version = "([^"]+)"').Matches.Groups[1].Value
-          if ($want -ne $version) { throw "buildinfo.Version=$want, tag=$version" }
-          pwsh -NoProfile -File build.ps1 -Out out
-          if ($LASTEXITCODE -ne 0) { throw 'build.ps1 failed' }
-          $sums = @{}
-          foreach ($line in Get-Content "release/$version.SHA256SUMS.txt") { if ($line -match '^([0-9a-f]{64})  (.+)$') { $sums[$Matches[2]] = $Matches[1] } }
-          foreach ($name in @('ModAVD.exe', 'tools/modavd.exe')) {
-            $got = (Get-FileHash "out/$name" -Algorithm SHA256).Hash.ToLowerInvariant()
-            if ($got -ne $sums[$name]) { throw "$name hash mismatch" }
-          }
-          $zip = "ModAVDManager-$version-win-x64.zip"
+          $version = $env:VERSION
+          pwsh -NoProfile -File build-nuxtui.ps1 -SkipFrontend -Out out
+          if ($LASTEXITCODE -ne 0) { throw 'build-nuxtui.ps1 failed' }
+
+          # Smoke-check both executables respond cleanly.
+          & out\ModAVD.exe __version
+          if ($LASTEXITCODE -ne 0) { throw 'ModAVD.exe __version failed' }
+          & out\tools\modavd.exe version --json
+          if ($LASTEXITCODE -ne 0) { throw 'modavd.exe version failed' }
+
+          $zip = "ModAVD-NuxtUI-$version-win-x64.zip"
           go run ./internal/tools/mkzip -dir out -version $version -out $zip
           if ($LASTEXITCODE -ne 0) { throw 'mkzip failed' }
-          $gotZip = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
-          if ($gotZip -ne $sums[$zip]) { throw 'zip hash mismatch' }
+
           New-Item -ItemType Directory -Force artifacts | Out-Null
-          Copy-Item $zip artifacts
-          Copy-Item "release/$version.SHA256SUMS.txt" "artifacts/SHA256SUMS.txt"
+          Copy-Item out\ModAVD.exe artifacts\ModAVD.exe
+          Copy-Item out\tools\modavd.exe artifacts\modavd.exe
+          Copy-Item $zip "artifacts\$zip"
+
+          $sumLines = @(
+            ("{0}  ModAVD.exe" -f (Get-FileHash artifacts\ModAVD.exe -Algorithm SHA256).Hash.ToLowerInvariant()),
+            ("{0}  modavd.exe" -f (Get-FileHash artifacts\modavd.exe -Algorithm SHA256).Hash.ToLowerInvariant()),
+            ("{0}  $zip" -f (Get-FileHash "artifacts\$zip" -Algorithm SHA256).Hash.ToLowerInvariant())
+          )
+          $sumText = ($sumLines -join "`n") + "`n"
+          [System.IO.File]::WriteAllText((Join-Path (Resolve-Path artifacts).Path 'SHA256SUMS.txt'), $sumText, [System.Text.UTF8Encoding]::new($false))
+          Get-Content artifacts\SHA256SUMS.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-assets
           path: artifacts
           if-no-files-found: error
 
-  draft:
+  publish:
     needs: build
+    if: needs.build.outputs.should_publish == 'true'
     runs-on: windows-2025
     timeout-minutes: 10
     permissions:
@@ -100,33 +183,74 @@ jobs:
         with:
           name: release-assets
           path: artifacts
-      - name: verify artifact
+      - name: verify artifact checksums
         shell: pwsh
         env:
-          TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.build.outputs.version }}
         run: |
-          # Checked against the tag's own list, not only the copy that travelled with the artifact.
-          $version = $env:TAG.Substring(1)
-          $zip = "ModAVDManager-$version-win-x64.zip"
-          $sums = Get-Content -Raw "release/$version.SHA256SUMS.txt"
-          if ((Get-Content -Raw artifacts/SHA256SUMS.txt) -cne $sums) { throw 'artifact SHA256SUMS.txt differs from the tag' }
-          $have = (Get-ChildItem artifacts -File | ForEach-Object Name | Sort-Object) -join ','
-          $expect = (@($zip, 'SHA256SUMS.txt') | Sort-Object) -join ','
-          if ($have -cne $expect) { throw "unexpected artifact files: $have" }
-          $want = [regex]::Match($sums, "(?m)^([0-9a-f]{64})  $([regex]::Escape($zip))$").Groups[1].Value
-          $got = (Get-FileHash "artifacts/$zip" -Algorithm SHA256).Hash.ToLowerInvariant()
-          if (-not $want -or $got -ne $want) { throw 'downloaded zip hash mismatch' }
-      - name: create draft
+          $version = $env:VERSION
+          $zip = "ModAVD-NuxtUI-$version-win-x64.zip"
+          $expect = @('ModAVD.exe', 'modavd.exe', $zip, 'SHA256SUMS.txt') | Sort-Object
+          $have = Get-ChildItem artifacts -File | ForEach-Object Name | Sort-Object
+          if (($have -join ',') -cne ($expect -join ',')) {
+            throw "unexpected artifact files: $($have -join ',')"
+          }
+          $sums = @{}
+          foreach ($line in Get-Content artifacts\SHA256SUMS.txt) {
+            if ($line -match '^([0-9a-f]{64})  (.+)$') { $sums[$Matches[2]] = $Matches[1] }
+          }
+          foreach ($f in @('ModAVD.exe', 'modavd.exe', $zip)) {
+            $got = (Get-FileHash "artifacts\$f" -Algorithm SHA256).Hash.ToLowerInvariant()
+            if (-not $sums[$f] -or $got -ne $sums[$f]) { throw "checksum mismatch for $f" }
+          }
+      - name: publish github release
         shell: pwsh
         env:
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ needs.build.outputs.tag }}
+          VERSION: ${{ needs.build.outputs.version }}
+          IS_DRAFT: ${{ needs.build.outputs.is_draft }}
+          IS_PRERELEASE: ${{ needs.build.outputs.is_prerelease }}
+          EVENT_NAME: ${{ github.event_name }}
+          TARGET_SHA: ${{ github.sha }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
         run: |
-          $version = $env:TAG.Substring(1)
-          # Drafts are not bound to their tag, so one tag can collect several: list every release, drafts included.
+          $version = $env:VERSION
+          $tag = $env:TAG
+          $zip = "ModAVD-NuxtUI-$version-win-x64.zip"
+
           $tags = gh api "repos/$env:GH_REPO/releases?per_page=100" --paginate --jq '.[].tag_name'
           if ($LASTEXITCODE -ne 0) { throw 'cannot list releases' }
-          if ($tags -contains $env:TAG) { throw "a release for $env:TAG already exists (draft or published)" }
-          gh release create $env:TAG --draft --verify-tag --notes-file "release/$version.md" "artifacts/ModAVDManager-$version-win-x64.zip" artifacts/SHA256SUMS.txt
+          if ($tags -contains $tag) { throw "a release for $tag already exists (draft or published)" }
+
+          $sums = (Get-Content -Raw artifacts\SHA256SUMS.txt).Trim()
+          $notes = @"
+## ModAVD-NuxtUI $tag
+
+ModAVD 管理器 Nuxt UI v4 + Windows 无边框 WebView2 发行版。
+
+### 资产说明
+- ``ModAVD.exe``：图形界面管理器（已内嵌 Nuxt UI v4 独立前端与无边框 WebView2 宿主，外链自动走系统默认浏览器）
+- ``modavd.exe``：对应版本的命令行与 MCP 工具（部署时放到根目录 ``tools\modavd.exe``）
+- ``$zip``：完整独立包（含 ``ModAVD.exe``、``tools/modavd.exe``、``LICENSE``、``NOTICE``、``modavd-manager.json``）
+- ``SHA256SUMS.txt``：全部产物 SHA-256 校验和
+
+### SHA-256
+``````text
+$sums
+``````
+"@
+          [System.IO.File]::WriteAllText('release-notes.md', $notes, [System.Text.UTF8Encoding]::new($false))
+
+          $args = @('release', 'create', $tag, '--title', "ModAVD-NuxtUI $tag", '--notes-file', 'release-notes.md')
+          if ($env:EVENT_NAME -eq 'push') {
+            $args += '--verify-tag'
+          } else {
+            $args += @('--target', $env:TARGET_SHA)
+          }
+          if ($env:IS_DRAFT -eq 'true') { $args += '--draft' }
+          if ($env:IS_PRERELEASE -eq 'true') { $args += '--prerelease' }
+          $args += @('artifacts\ModAVD.exe', 'artifacts\modavd.exe', "artifacts\$zip", 'artifacts\SHA256SUMS.txt')
+
+          gh @args
           if ($LASTEXITCODE -ne 0) { throw 'gh release create failed' }

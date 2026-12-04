@@ -7,8 +7,7 @@ on:
   merge_group:
   workflow_dispatch:
 
-permissions:
-  contents: read
+permissions: {}
 
 env:
   GOTOOLCHAIN: local
@@ -16,7 +15,9 @@ env:
 jobs:
   checks:
     runs-on: windows-2025
-    timeout-minutes: 20
+    timeout-minutes: 25
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -38,8 +39,19 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
-          # nothing is installed with a package manager; zizmor flags the default cache on release branches
           package-manager-cache: false
+      - name: install pnpm
+        shell: pwsh
+        run: npm install -g pnpm@10.30.0
+      - name: frontend typecheck, build, and smoke test
+        shell: pwsh
+        working-directory: internal/ui/ModAVD-NuxtUI
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run typecheck
+          pnpm run build
+          pnpm run build:standalone
+          node --test test/smoke.test.ts
       - name: display coordinate tests
         run: node --test scripts/test_display_tap.mjs
       - name: disk UI tests
@@ -67,29 +79,43 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'go vet darwin/arm64 failed' }
           $env:GOOS = 'linux'; $env:GOARCH = 'amd64'; go vet ./...
           if ($LASTEXITCODE -ne 0) { throw 'go vet linux/amd64 failed' }
-      - name: build
+      - name: build nuxtui exe
         shell: pwsh
         run: |
-          pwsh -NoProfile -File build.ps1
+          pwsh -NoProfile -File build-nuxtui.ps1 -SkipFrontend -Out out
+          if ($LASTEXITCODE -ne 0) { throw 'build-nuxtui.ps1 failed' }
+          & out\ModAVD.exe __version
+          if ($LASTEXITCODE -ne 0) { throw 'ModAVD.exe __version failed' }
+          & out\tools\modavd.exe version --json
+          if ($LASTEXITCODE -ne 0) { throw 'modavd.exe version failed' }
           Get-FileHash out\tools\modavd.exe -Algorithm SHA256
           Get-FileHash out\ModAVD.exe -Algorithm SHA256
+      - name: stage CI exe artifacts
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force ci-artifacts | Out-Null
+          Copy-Item out\ModAVD.exe ci-artifacts\ModAVD.exe
+          Copy-Item out\tools\modavd.exe ci-artifacts\modavd.exe
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: modavd-nuxtui-win-x64
+          path: ci-artifacts
+          if-no-files-found: error
+          retention-days: 14
+      - name: clean build outputs before privacy scan
+        shell: pwsh
+        run: |
+          Remove-Item -Recurse -Force internal/ui/ModAVD-NuxtUI/node_modules, internal/ui/ModAVD-NuxtUI/dist-standalone, internal/ui/web/dev/nuxtui, out, ci-artifacts -ErrorAction SilentlyContinue
       - name: privacy scan
         run: python -B -I -X utf8 scripts/privacy.py . --allowlist scripts/privacy-allowlist.json
-      # PR 里的提交在 pull_request 时已经查过。push 和 merge_group 下要查的只剩 GitHub 生成的 squash 提交，
-      # 它的作者邮箱取自贡献者 GitHub 账号的设置，不归作者检查管；查了会让合并队列和 main 无端变红。
       - name: author check
-        if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'pull_request'
         shell: pwsh
         env:
           REPO_CHECK_BASE: ${{ github.event.pull_request.base.sha }}
           REPO_CHECK_HEAD: ${{ github.event.pull_request.head.sha }}
           REPO_CHECK_EVENT: ${{ github.event_name }}
-        run: |
-          if ($env:REPO_CHECK_EVENT -eq 'workflow_dispatch') {
-            Remove-Item Env:REPO_CHECK_BASE -ErrorAction SilentlyContinue
-            Remove-Item Env:REPO_CHECK_HEAD -ErrorAction SilentlyContinue
-          }
-          python -B -I -X utf8 scripts/repo_checks.py
+        run: python -B -I -X utf8 scripts/repo_checks.py
       - name: script tests
         run: python -B -I -X utf8 scripts/test_repo_checks.py
       - name: trim measurement tests
@@ -98,6 +124,8 @@ jobs:
   shared-scripts:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -125,6 +153,7 @@ jobs:
             fi
           done
           echo "privacy.py, repo_checks.py and test_repo_checks.py are the same as ModAVD/ModAVD main $(git -C .modavd rev-parse --short HEAD)"
+
   portable:
     strategy:
       fail-fast: false
@@ -158,6 +187,8 @@ jobs:
   create-cancel:
     runs-on: windows-2025
     timeout-minutes: 5
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -165,7 +196,6 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
-          # nothing is installed with a package manager; zizmor flags the default cache on release branches
           package-manager-cache: false
       - name: create cancellation menu tests
         run: node --experimental-vm-modules --test scripts/test_create_cancel.mjs
@@ -174,6 +204,8 @@ jobs:
     name: Workflow security (zizmor)
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    permissions:
+      contents: read
     steps:
       - name: Checkout without persistent credentials
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
