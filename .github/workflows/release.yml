@@ -150,12 +150,13 @@ jobs:
 
           New-Item -ItemType Directory -Force artifacts | Out-Null
           Copy-Item out\ModAVD.exe artifacts\ModAVD.exe
-          Copy-Item out\tools\modavd.exe artifacts\modavd.exe
+          # Use a distinct filename on flat release assets because Windows & GitHub Releases treat ModAVD.exe/modavd.exe case-insensitively.
+          Copy-Item out\tools\modavd.exe artifacts\modavd-cli.exe
           Copy-Item $zip "artifacts\$zip"
 
           $sumLines = @(
             ("{0}  ModAVD.exe" -f (Get-FileHash artifacts\ModAVD.exe -Algorithm SHA256).Hash.ToLowerInvariant()),
-            ("{0}  modavd.exe" -f (Get-FileHash artifacts\modavd.exe -Algorithm SHA256).Hash.ToLowerInvariant()),
+            ("{0}  modavd-cli.exe" -f (Get-FileHash artifacts\modavd-cli.exe -Algorithm SHA256).Hash.ToLowerInvariant()),
             ("{0}  $zip" -f (Get-FileHash "artifacts\$zip" -Algorithm SHA256).Hash.ToLowerInvariant())
           )
           $sumText = ($sumLines -join "`n") + "`n"
@@ -190,7 +191,7 @@ jobs:
         run: |
           $version = $env:VERSION
           $zip = "ModAVD-NuxtUI-$version-win-x64.zip"
-          $expect = @('ModAVD.exe', 'modavd.exe', $zip, 'SHA256SUMS.txt') | Sort-Object
+          $expect = @('ModAVD.exe', 'modavd-cli.exe', $zip, 'SHA256SUMS.txt') | Sort-Object
           $have = Get-ChildItem artifacts -File | ForEach-Object Name | Sort-Object
           if (($have -join ',') -cne ($expect -join ',')) {
             throw "unexpected artifact files: $($have -join ',')"
@@ -199,7 +200,7 @@ jobs:
           foreach ($line in Get-Content artifacts\SHA256SUMS.txt) {
             if ($line -match '^([0-9a-f]{64})  (.+)$') { $sums[$Matches[2]] = $Matches[1] }
           }
-          foreach ($f in @('ModAVD.exe', 'modavd.exe', $zip)) {
+          foreach ($f in @('ModAVD.exe', 'modavd-cli.exe', $zip)) {
             $got = (Get-FileHash "artifacts\$f" -Algorithm SHA256).Hash.ToLowerInvariant()
             if (-not $sums[$f] -or $got -ne $sums[$f]) { throw "checksum mismatch for $f" }
           }
@@ -231,7 +232,7 @@ jobs:
             "",
             "### 资产说明",
             '- `ModAVD.exe`：图形界面管理器（已内嵌 Nuxt UI v4 独立前端与无边框 WebView2 宿主，外链自动走系统默认浏览器）',
-            '- `modavd.exe`：对应版本的命令行与 MCP 工具（部署时放到根目录 `tools\modavd.exe`）',
+            '- `modavd-cli.exe`：对应版本的命令行与 MCP 工具（单独取用时部署到根目录 `tools\modavd.exe`）',
             "- ``$zip``：完整独立包（含 ``ModAVD.exe``、``tools/modavd.exe``、``LICENSE``、``NOTICE``、``modavd-manager.json``）",
             '- `SHA256SUMS.txt`：全部产物 SHA-256 校验和',
             "",
@@ -251,7 +252,7 @@ jobs:
           }
           if ($env:IS_DRAFT -eq 'true') { $args += '--draft' }
           if ($env:IS_PRERELEASE -eq 'true') { $args += '--prerelease' }
-          $args += @('artifacts\ModAVD.exe', 'artifacts\modavd.exe', "artifacts\$zip", 'artifacts\SHA256SUMS.txt')
+          $args += @('artifacts\ModAVD.exe', 'artifacts\modavd-cli.exe', "artifacts\$zip", 'artifacts\SHA256SUMS.txt')
 
           gh @args
           if ($LASTEXITCODE -ne 0) { throw 'gh release create failed' }
