@@ -128,7 +128,7 @@ jobs:
           pnpm run typecheck
           pnpm run build
           pnpm run build:standalone
-          node --test test/smoke.test.ts
+          pnpm run test:browser
       - name: build executables and package release assets
         shell: pwsh
         env:

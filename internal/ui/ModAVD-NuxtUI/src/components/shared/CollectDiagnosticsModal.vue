@@ -16,25 +16,48 @@ const emit = defineEmits<{
 }>()
 
 const selectedIndexes = ref<number[]>([])
+const includeBugReport = ref(false)
 const submitting = ref(false)
 const collectError = ref('')
 const collectAdvice = ref('')
+let selectionTouched = false
+
+const selectedInstances = computed(() =>
+  props.store.state.instances.filter((inst) => selectedIndexes.value.includes(inst.index)),
+)
+const canIncludeBugReport = computed(() =>
+  props.store.state.bugReportSupported && selectedInstances.value.some((inst) => inst.status === 'online'),
+)
+watch(canIncludeBugReport, (allowed) => {
+  if (!allowed) includeBugReport.value = false
+})
 
 watch(
   () => [props.open, props.preselectIndex] as const,
-  ([isOpen, preIdx]) => {
+  ([isOpen, preIdx], _previous, onCleanup) => {
     if (!isOpen) return
+    selectionTouched = false
+    includeBugReport.value = false
     collectError.value = ''
     collectAdvice.value = ''
     const all = props.store.state.instances
     if (preIdx !== null && preIdx !== undefined && all.some((i) => i.index === preIdx)) {
       selectedIndexes.value = [preIdx]
-    } else {
-      // #316: Default to running / starting instances; if none are running, select all
-      const active = all.filter((i) => i.status === 'online' || i.status === 'starting').map((i) => i.index)
-      selectedIndexes.value = active.length > 0 ? active : all.map((i) => i.index)
+      return
     }
+    const active = (status: string) => status === 'online' || status === 'starting'
+    selectedIndexes.value = all.filter((i) => active(i.status)).map((i) => i.index)
+    // 最近实例可能稍后返回，但不能覆盖用户已经修改或提交的选择。
+    let current = true
+    onCleanup(() => { current = false })
+    void props.store.getRecentDiagnosticInstances().then((recent) => {
+      if (!current || selectionTouched) return
+      selectedIndexes.value = props.store.state.instances
+        .filter((i) => active(i.status) || recent.includes(i.index))
+        .map((i) => i.index)
+    })
   },
+  { immediate: true },
 )
 
 const activeCollectJob = computed(() =>
@@ -45,26 +68,33 @@ const isRunningCollect = computed(() => Boolean(activeCollectJob.value))
 const lastCollect = computed(() => props.store.state.lastCollect)
 
 function toggleInstance(idx: number): void {
+  selectionTouched = true
   const cur = selectedIndexes.value
   if (cur.includes(idx)) selectedIndexes.value = cur.filter((x) => x !== idx)
   else selectedIndexes.value = [...cur, idx]
 }
 
 function selectAll(): void {
+  selectionTouched = true
   selectedIndexes.value = props.store.state.instances.map((i) => i.index)
 }
 
 function clearSelection(): void {
+  selectionTouched = true
   selectedIndexes.value = []
 }
 
 async function startCollect(): Promise<void> {
   if (submitting.value || isRunningCollect.value) return
+  selectionTouched = true
   submitting.value = true
   collectError.value = ''
   collectAdvice.value = ''
   try {
-    const res = await props.store.collectDiagnostics(selectedIndexes.value)
+    const res = await props.store.collectDiagnostics(
+      selectedInstances.value.map((inst) => inst.index),
+      canIncludeBugReport.value && includeBugReport.value,
+    )
     if (!res.ok) {
       collectError.value = res.error || '收集问题信息失败'
       collectAdvice.value = res.advice || ''
@@ -80,9 +110,9 @@ async function startCollect(): Promise<void> {
   <UModal
     :open="open"
     title="收集问题信息"
-    description="问题包只保存在这台电脑上，不会自动上传；导出前自动脱敏本机路径与账号凭据。"
+    description="问题包只保存在这台电脑上，不会自动上传。分享前请核对包内的隐私说明。"
     :ui="{
-      overlay: 'fixed inset-0 z-60 bg-black/55 backdrop-blur-xs',
+      overlay: 'fixed inset-0 z-60 bg-black/55',
       content: 'z-[61] sm:max-w-xl bg-(--ui-bg-elevated) ring-1 ring-(--ui-border-accented) shadow-2xl',
     }"
     @update:open="emit('update:open', $event)"
@@ -132,7 +162,23 @@ async function startCollect(): Promise<void> {
           </div>
 
           <p v-if="store.state.instances.length > 0" class="text-[11px] text-(--ui-text-muted)">
-            已选 {{ selectedIndexes.length }} / {{ store.state.instances.length }} 台实例（若当前后台尚未合并按实例筛选接口，将自动回退为整目录收集）。
+            已选 {{ selectedInstances.length }} / {{ store.state.instances.length }} 台实例。
+            未选择实例时只收集宿主公共信息；公共日志仍可能含实例相关信息。
+          </p>
+        </div>
+
+        <div v-if="store.state.bugReportSupported" class="space-y-1 text-xs">
+          <label class="flex items-center gap-2">
+            <input
+              v-model="includeBugReport"
+              type="checkbox"
+              :disabled="!canIncludeBugReport || submitting || isRunningCollect"
+              class="size-4 accent-(--ui-primary)"
+            />
+            附带完整系统报告（较大，含更多隐私，只放进 crash 文件夹）
+          </label>
+          <p v-if="!canIncludeBugReport" class="text-(--ui-text-muted)">
+            选择至少一台正在运行的实例后，才可附带完整系统报告。
           </p>
         </div>
 

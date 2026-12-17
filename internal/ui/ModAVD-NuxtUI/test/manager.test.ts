@@ -1,15 +1,45 @@
 import assert from 'node:assert/strict'
-import { test } from 'node:test'
-import { chromium, type Locator } from 'playwright-core'
+import { execFileSync } from 'node:child_process'
+import { cp, mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { test, type TestContext } from 'node:test'
+import { fileURLToPath } from 'node:url'
+import { preview } from 'vite'
+import type { Locator } from 'playwright-core'
+import { contentSecurityPolicy, launchChromium } from './browser-preview.ts'
+
+async function managerPreview(t: TestContext): Promise<string> {
+  if (process.env.MODAVD_MANAGER_URL) return process.env.MODAVD_MANAGER_URL
+  const web = await mkdtemp(join(tmpdir(), 'modavd-manager-web-'))
+  let server: Awaited<ReturnType<typeof preview>> | undefined
+  t.after(async () => {
+    try {
+      await server?.close()
+    } finally {
+      await rm(web, { recursive: true, force: true })
+    }
+  })
+  const source = fileURLToPath(new URL('../../web/', import.meta.url))
+  const standalonePreview = resolve(source, 'dev', 'nuxtui')
+  await cp(source, web, { recursive: true, filter: (path) => resolve(path) !== standalonePreview })
+  execFileSync(process.execPath, [fileURLToPath(new URL('../assemble-manager.ts', import.meta.url)), web])
+  server = await preview({
+    configFile: false,
+    build: { outDir: web },
+    preview: { host: '127.0.0.1', port: 0, headers: { 'Content-Security-Policy': contentSecurityPolicy } },
+  })
+  const url = server.resolvedUrls?.local[0]
+  assert.ok(url, 'Vite preview must expose the assembled manager')
+  return url
+}
 
 test('Nuxt UI controls drive the original manager against its development mock', async (t) => {
-  const managerUrl = process.env.MODAVD_MANAGER_URL
-  assert.ok(managerUrl, 'MODAVD_MANAGER_URL must be set')
-  const url = new URL(managerUrl)
+  const url = new URL(await managerPreview(t))
   assert.equal(url.hostname, '127.0.0.1')
   url.searchParams.set('mock', 'normal')
 
-  const browser = await chromium.launch({ channel: 'msedge' })
+  const browser = await launchChromium()
   t.after(() => browser.close())
   const page = await browser.newPage()
   page.setDefaultTimeout(12000)
@@ -29,7 +59,7 @@ test('Nuxt UI controls drive the original manager against its development mock',
   await cards.first().waitFor()
   assert.ok(await cards.count())
 
-  const toolbarButtons = ['updChip', 'actBtn', 'deleteManyBtn', 'createBtn']
+  const toolbarButtons = ['updChip', 'feedbackChip', 'deleteManyBtn', 'createBtn']
   async function checkPalette(): Promise<string[][]> {
     const palette = await page.waitForFunction((ids: string[]) => {
       const paint = (button: Element | null) => {
@@ -66,12 +96,15 @@ test('Nuxt UI controls drive the original manager against its development mock',
     await dialog.waitFor({ state: 'hidden' })
   }
 
-  await page.locator('#checkChip').click()
-  await close(page.getByRole('dialog', { name: '电脑检查' }))
   await page.locator('[data-nuxt-action="updChip"]').click()
   await close(page.getByRole('dialog', { name: '设置', exact: true }))
-  await page.locator('[data-nuxt-action="actBtn"]').click()
-  await close(page.getByRole('dialog', { name: '活动', exact: true }))
+  const feedbackButton = page.locator('[data-nuxt-action="feedbackChip"]')
+  await page.locator('#feedbackChip').evaluate((button) => button.classList.add('is-alarm'))
+  await feedbackButton.and(page.locator('.is-alarm')).waitFor()
+  await feedbackButton.click()
+  const feedback = page.getByRole('dialog', { name: '问题反馈', exact: true })
+  await feedback.getByRole('heading', { name: '最近任务和消息' }).waitFor()
+  await close(feedback)
   await page.locator('[data-nuxt-action="deleteManyBtn"]').click()
   await close(page.getByRole('alertdialog', { name: '批量删除实例' }))
 

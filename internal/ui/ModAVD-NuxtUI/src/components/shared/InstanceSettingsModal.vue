@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import type { FeatureAction, FeatureKind } from './InstanceFeatureModal.vue'
+import { changedInstanceSettings, readInstanceSettings } from '../../data/instanceSettings'
 import type { Instance, ModAVDStore, Orientation, SoundMode } from '../../data/store'
 
 const props = withDefaults(defineProps<{
@@ -20,22 +21,30 @@ const emit = defineEmits<{
 const saving = ref(false)
 const saveError = ref('')
 const saveAdvice = ref('')
+const initial = ref(readInstanceSettings(props.instance))
+const draft = ref({ ...initial.value })
+let openSequence = 0
 
-watch(() => props.open, (val) => {
-  if (val) {
-    saving.value = false
-    saveError.value = ''
-    saveAdvice.value = ''
-  }
-})
+watch([() => props.open, () => props.instance.index], ([open]) => {
+  openSequence++
+  if (!open) return
+  initial.value = readInstanceSettings(props.instance)
+  draft.value = { ...initial.value }
+  saving.value = false
+  saveError.value = ''
+  saveAdvice.value = ''
+}, { immediate: true })
 
 async function onSave(): Promise<void> {
   if (saving.value) return
+  const sequence = openSequence
   saving.value = true
   saveError.value = ''
   saveAdvice.value = ''
   try {
-    const res = await props.store.saveInstanceSettings(props.instance)
+    const patch = changedInstanceSettings(initial.value, draft.value)
+    const res = await props.store.saveInstanceSettings(props.instance.index, patch)
+    if (sequence !== openSequence) return
     if (res.ok) {
       emit('update:open', false)
     } else {
@@ -43,7 +52,7 @@ async function onSave(): Promise<void> {
       saveAdvice.value = res.advice || ''
     }
   } finally {
-    saving.value = false
+    if (sequence === openSequence) saving.value = false
   }
 }
 
@@ -69,7 +78,7 @@ const memoryOptions = computed(() =>
       { label: '6 GB', value: 6144 },
       { label: '8 GB', value: 8192 },
     ],
-    props.instance.config.memoryMb,
+    initial.value.memoryMb,
     (v) => `${+(v / 1024).toFixed(1)} GB`,
   ),
 )
@@ -81,7 +90,7 @@ const cpuOptions = computed(() =>
       { label: '4 核', value: 4 },
       { label: '6 核', value: 6 },
     ],
-    props.instance.config.cpu,
+    initial.value.cpu,
     (v) => `${v} 核`,
   ),
 )
@@ -92,7 +101,7 @@ const fpsOptions = computed(() =>
       { label: '30 Hz', value: 30 },
       { label: '60 Hz', value: 60 },
     ],
-    props.instance.config.fps,
+    initial.value.fps,
     (v) => `${v} Hz`,
   ),
 )
@@ -103,13 +112,13 @@ const resOptions = computed(() =>
       { label: '720p (1280×720)', value: 720 },
       { label: '1080p (1920×1080)', value: 1080 },
     ],
-    props.instance.config.resolution,
+    initial.value.resolution,
     (v) => `${v}p`,
   ),
 )
 
 const dpiOptions = computed(() => {
-  const autoVal = props.instance.config.resolution === 1080 ? 280 : 240
+  const autoVal = draft.value.resolution === 1080 ? 280 : 240
   return withCurrent(
     [
       { label: `DPI 自动（${autoVal}）`, value: 0 },
@@ -120,7 +129,7 @@ const dpiOptions = computed(() => {
       { label: '400 DPI', value: 400 },
       { label: '480 DPI', value: 480 },
     ],
-    props.instance.config.dpiSetting,
+    initial.value.dpiSetting,
     (v) => `${v} DPI`,
   )
 })
@@ -150,7 +159,7 @@ const diskPercent = computed(() => {
     :title="`实例设置 · ${instance.title} · ${instance.name}`"
     :description="`ADB ${instance.adb || '未分配'} · 硬件与显示参数修改将在下次开机生效`"
     :ui="{
-      overlay: 'fixed inset-0 z-60 bg-black/55 backdrop-blur-xs',
+      overlay: 'fixed inset-0 z-60 bg-black/55',
       content: 'z-[61] sm:max-w-2xl bg-(--ui-bg-elevated) ring-1 ring-(--ui-border-accented) shadow-2xl',
     }"
     @update:open="emit('update:open', $event)"
@@ -162,16 +171,16 @@ const diskPercent = computed(() => {
         <!-- Hardware & Display (#360, #372, #373, #374, #375 — no language/timezone rows) -->
         <div v-if="activeTab === 'hardware'" class="space-y-4">
           <UFormField label="显示名称">
-            <UInput v-model="instance.title" size="sm" class="w-full" />
+            <UInput v-model="draft.title" size="sm" class="w-full" />
           </UFormField>
 
           <!-- #375: Memory / CPU / FPS in one row -->
           <div class="space-y-1.5">
             <span class="text-xs font-semibold text-(--ui-text-highlighted)">性能配置（内存 / CPU / 帧率）</span>
             <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
-              <USelect v-model="instance.config.memoryMb" :items="memoryOptions" size="sm" class="w-full" />
-              <USelect v-model="instance.config.cpu" :items="cpuOptions" size="sm" class="w-full" />
-              <USelect v-model="instance.config.fps" :items="fpsOptions" size="sm" class="w-full" />
+              <USelect v-model="draft.memoryMb" aria-label="内存" :items="memoryOptions" size="sm" class="w-full" />
+              <USelect v-model="draft.cpu" aria-label="CPU 核数" :items="cpuOptions" size="sm" class="w-full" />
+              <USelect v-model="draft.fps" aria-label="帧率" :items="fpsOptions" size="sm" class="w-full" />
             </div>
           </div>
 
@@ -179,9 +188,9 @@ const diskPercent = computed(() => {
           <div class="space-y-1.5">
             <span class="text-xs font-semibold text-(--ui-text-highlighted)">画面显示（分辨率 / DPI / 方向）</span>
             <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
-              <USelect v-model="instance.config.resolution" :items="resOptions" size="sm" class="w-full" />
-              <USelect v-model="instance.config.dpiSetting" :items="dpiOptions" size="sm" class="w-full" />
-              <USelect v-model="instance.config.orientation" :items="orientationOptions" size="sm" class="w-full" />
+              <USelect v-model="draft.resolution" aria-label="分辨率" :items="resOptions" size="sm" class="w-full" />
+              <USelect v-model="draft.dpiSetting" aria-label="DPI 设置" :items="dpiOptions" size="sm" class="w-full" />
+              <USelect v-model="draft.orientation" aria-label="画面方向" :items="orientationOptions" size="sm" class="w-full" />
             </div>
             <p class="text-[11px] text-(--ui-text-muted)">下次开机生效；自动化工具里的分辨率也要跟着改。</p>
           </div>
@@ -195,7 +204,7 @@ const diskPercent = computed(() => {
                   <span class="text-xs font-semibold text-(--ui-text-highlighted)">声音输出</span>
                   <UBadge color="neutral" variant="soft" size="xs">下次开机生效</UBadge>
                 </div>
-                <USelect v-model="instance.config.sound" :items="soundOptions" size="sm" class="w-full" />
+                <USelect v-model="draft.sound" aria-label="声音输出" :items="soundOptions" size="sm" class="w-full" />
               </div>
               <p class="mt-2.5 text-[11px] text-(--ui-text-muted)">
                 无头脚本不开声卡更省 CPU（若后端尚未合入三档声音接口，非「不开启」将按开启保存）。
@@ -214,7 +223,7 @@ const diskPercent = computed(() => {
                     <p class="text-xs font-medium text-(--ui-text-highlighted)">应用保活</p>
                     <p class="text-[11px] text-(--ui-text-muted)">后台挂机时防止系统清理进程</p>
                   </div>
-                  <USwitch v-model="instance.config.appKeepalive" />
+                  <USwitch v-model="draft.appKeepalive" aria-label="应用保活" />
                 </div>
                 <div class="flex items-center justify-between gap-3 py-2.5 last:pb-0">
                   <div class="min-w-0">

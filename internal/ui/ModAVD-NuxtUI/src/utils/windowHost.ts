@@ -77,11 +77,8 @@ function isInteractiveTarget(target: EventTarget | null): boolean {
 
 export function startWindowDrag(event: MouseEvent): void {
   if (!isFramelessHost || event.button !== 0 || isInteractiveTarget(event.target)) return
-  if (event.detail >= 2) {
-    event.preventDefault()
-    toggleWindowMaximize()
-    return
-  }
+  // The ensuing dblclick is the single request to toggle maximization.
+  if (event.detail >= 2) return
   event.preventDefault()
   postToHost({ type: 'drag' })
 }

@@ -96,7 +96,7 @@ async function onRemoveModule(mod: KernelSUModule): Promise<void> {
     title="KernelSU 模块管理"
     :description="instance ? `${instance.title}（#${instance.index}）的模块列表与一键批量导入` : ''"
     :ui="{
-      overlay: 'fixed inset-0 z-60 bg-black/55 backdrop-blur-xs',
+      overlay: 'fixed inset-0 z-60 bg-black/55',
       content: 'z-[61] sm:max-w-xl bg-(--ui-bg-elevated) ring-1 ring-(--ui-border-accented) shadow-2xl',
     }"
   >

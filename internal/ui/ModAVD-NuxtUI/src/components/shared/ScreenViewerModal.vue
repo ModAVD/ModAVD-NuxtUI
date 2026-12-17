@@ -26,7 +26,11 @@ let timer: ReturnType<typeof setTimeout> | null = null
 let activeSeq = 0
 let frameTimestamps: number[] = []
 
-const isOnline = computed(() => props.instance?.status === 'online')
+// The dialog was opened from a snapshot that SSE may have since replaced.
+const liveInstance = computed(() => props.store.state.liveMode
+  ? props.store.state.instances.find((inst) => inst.index === props.instance?.index)
+  : props.instance)
+const isOnline = computed(() => liveInstance.value?.status === 'online' && !liveInstance.value.stopping)
 
 watch(targetFps, (v) => {
   const clamped = Math.min(30, Math.max(2, Math.round(Number(v) || 15)))
@@ -64,10 +68,10 @@ async function pumpFrame(seq: number): Promise<void> {
         credentials: 'same-origin',
         cache: 'no-store',
       })
-      if (seq !== activeSeq) return
+      if (seq !== activeSeq || !isOnline.value) return
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
       const blob = await res.blob()
-      if (seq !== activeSeq) return
+      if (seq !== activeSeq || !isOnline.value) return
       const nextUrl = URL.createObjectURL(blob)
       revokeFrame()
       frameUrl.value = nextUrl
@@ -136,7 +140,7 @@ function onScreenClick(ev: MouseEvent): void {
     :title="instance ? `${instance.title} · 实时画面` : '实时画面'"
     :description="instance ? `设定 ${targetFps} 帧/秒${actualFps > 0 ? ` · 实际 ${actualFps} 帧/秒` : ''} · 点击画面可直接发送触控` : ''"
     :ui="{
-      overlay: 'fixed inset-0 z-60 bg-black/65 backdrop-blur-xs',
+      overlay: 'fixed inset-0 z-60 bg-black/65',
       content: 'z-[61] sm:max-w-4xl bg-(--ui-bg-elevated) ring-1 ring-(--ui-border-accented) shadow-2xl',
     }"
   >

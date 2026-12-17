@@ -128,7 +128,7 @@ async function onSubmit(): Promise<void> {
     :title="modalTitle"
     :description="instance ? `目标实例：${instance.title}（#${instance.index}）` : ''"
     :ui="{
-      overlay: 'fixed inset-0 z-60 bg-black/55 backdrop-blur-xs',
+      overlay: 'fixed inset-0 z-60 bg-black/55',
       content: 'z-[61] sm:max-w-lg bg-(--ui-bg-elevated) ring-1 ring-(--ui-border-accented) shadow-2xl',
     }"
   >
