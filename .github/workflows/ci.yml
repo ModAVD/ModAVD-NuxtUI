@@ -51,7 +51,7 @@ jobs:
           pnpm run typecheck
           pnpm run build
           pnpm run build:standalone
-          node --test test/smoke.test.ts test/diag-collect.test.ts test/shutdown-thumbnail.test.ts
+          node --test --test-concurrency=1 test/smoke.test.ts test/diag-collect.test.ts test/shutdown-thumbnail.test.ts
       - name: display coordinate tests
         run: node --test scripts/test_display_tap.mjs
       - name: disk UI tests

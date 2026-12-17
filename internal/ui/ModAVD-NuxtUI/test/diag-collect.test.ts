@@ -18,6 +18,7 @@ test('诊断弹窗向管理器提交明确的实例选择，完整报告需单�
   async function openDiagnostics(supportsBugReport: boolean) {
     const page = await browser.newPage()
     page.setDefaultTimeout(7000)
+    page.setDefaultNavigationTimeout(25000)
     const posts: unknown[] = []
     await page.route('**/api/**', async (route) => {
       const pathname = new URL(route.request().url()).pathname

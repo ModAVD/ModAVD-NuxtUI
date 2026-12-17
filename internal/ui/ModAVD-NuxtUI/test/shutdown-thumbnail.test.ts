@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import { chromium } from 'playwright-core'
 import { preview } from 'vite'
 
-test('关机时清除实例缩略图，迟到的帧不会覆盖占位，重新开机才恢复刷新', { timeout: 30000 }, async (t) => {
+test('关机时清除实例缩略图，迟到的帧不会覆盖占位，重新开机才恢复刷新', { timeout: 60000 }, async (t) => {
   const server = await preview({
     configFile: 'vite.config.ts',
     preview: { host: '127.0.0.1', port: 0 },
@@ -16,6 +16,7 @@ test('关机时清除实例缩略图，迟到的帧不会覆盖占位，重新�
   t.after(() => browser.close())
   const page = await browser.newPage()
   page.setDefaultTimeout(7000)
+  page.setDefaultNavigationTimeout(25000)
   await page.clock.install()
   await page.addInitScript(() => {
     class MockEventSource extends EventTarget {

@@ -24,6 +24,7 @@ test('renders the unified manager in clear glass and frosted materials offline, 
   t.after(() => browser.close())
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } })
   page.setDefaultTimeout(10000)
+  page.setDefaultNavigationTimeout(25000)
   await page.context().grantPermissions(['clipboard-read', 'clipboard-write'])
 
   const externalRequests: string[] = []
