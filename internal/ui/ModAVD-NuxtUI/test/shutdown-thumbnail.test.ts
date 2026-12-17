@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { chromium } from 'playwright-core'
 import { preview } from 'vite'
+import { startBrowserPreview } from './browser-preview.ts'
 
 test('关机时清除实例缩略图，迟到的帧不会覆盖占位，重新开机才恢复刷新', { timeout: 60000 }, async (t) => {
   const server = await preview({
@@ -220,4 +221,59 @@ test('客体失联可发送一次强制关机，真正关机中不重复请求�
   await page.clock.runFor(3000)
   assert.equal(screenshotRequests, pausedCount, '管理器关机中不得请求截图')
   assert.deepEqual(stopPosts, [{ force: true }])
+})
+
+test('reconnecting after a missed shutdown result refreshes jobs and unblocks the next start', async (t) => {
+  const { browser, baseUrl } = await startBrowserPreview(t)
+  const page = await browser.newPage()
+  await page.addInitScript(() => {
+    class LocalStream extends EventTarget {
+      onopen?: () => void
+      onerror?: () => void
+      constructor() {
+        super()
+        queueMicrotask(() => this.onopen?.())
+        window.addEventListener('test-reconnect', () => {
+          this.onerror?.()
+          this.onopen?.()
+        })
+        window.addEventListener('test-instance-update', (event) =>
+          this.dispatchEvent(new MessageEvent('instances', { data: (event as CustomEvent<string>).detail })))
+      }
+    }
+    Object.defineProperty(window, 'EventSource', { value: LocalStream })
+  })
+  const live = { index: 0, title: '重连测试实例', status: 'online', running: true }
+  const job = { id: 'stop-disconnected', index: 0, kind: 'stop', state: 'running' }
+  let jobReads = 0
+  let startPosts = 0
+  await page.route('**/api/**', async (route) => {
+    const path = new URL(route.request().url()).pathname
+    if (path === '/api/instances') return route.fulfill({ json: { instances: [live] } })
+    if (path === '/api/jobs') return route.fulfill({ json: { jobs: ++jobReads === 1 ? [] : [{ ...job, state: 'done' }] } })
+    if (path === '/api/instances/0/stop') return route.fulfill({ status: 202, json: job })
+    if (path === '/api/instances/0/start') {
+      startPosts++
+      return route.fulfill({ status: 409, json: { error: { message: '测试：不实际启动' } } })
+    }
+    return route.fulfill({ json: {} })
+  })
+  await page.goto(baseUrl)
+  const list = page.getByRole('region', { name: '实例列表' })
+  const stop = page.waitForResponse((res) => new URL(res.url()).pathname.endsWith('/stop'))
+  await list.getByRole('button', { name: '关机', exact: true }).click()
+  await stop
+  await page.evaluate((inst) => {
+    const detail = JSON.stringify({ instances: [{ ...inst, running: false, status: 'offline' }] })
+    window.dispatchEvent(new Event('test-reconnect'))
+    window.dispatchEvent(new CustomEvent('test-instance-update', { detail }))
+  }, live)
+  await page.getByRole('navigation').getByRole('button', { name: /^活动日志/ }).click()
+  await page.getByText('已完成', { exact: true }).first().waitFor()
+  assert.equal(jobReads, 2)
+  await page.getByRole('navigation').getByRole('button', { name: '实例工作台', exact: true }).click()
+  const start = page.waitForResponse((res) => new URL(res.url()).pathname.endsWith('/start'))
+  await list.getByRole('button', { name: '开机', exact: true }).click()
+  await start
+  assert.equal(startPosts, 1)
 })

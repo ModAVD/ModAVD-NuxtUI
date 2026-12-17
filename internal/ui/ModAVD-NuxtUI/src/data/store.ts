@@ -1264,6 +1264,33 @@ export function createModAVDStore(): ModAVDStore {
     state.checkError = errorMessage(error) || '无法读取检查结果'
   }
 
+  let jobsRequest = 0
+
+  async function loadJobs(reconcile: boolean): Promise<void> {
+    const request = ++jobsRequest
+    const before = new Map(state.jobs.map((job) => [job.id, job]))
+    try {
+      const res = await apiJson<RawJob[] | { jobs?: RawJob[] }>('GET', '/api/jobs')
+      if (request !== jobsRequest) return
+      const list = Array.isArray(res) ? res : (res?.jobs || [])
+      const positions = new Map(state.jobs.map(({ id }, index) => [id, index]))
+      for (const raw of list) {
+        if (!raw.id) continue
+        const position = positions.get(raw.id)
+        if (position === undefined) {
+          positions.set(raw.id, state.jobs.length)
+          state.jobs.push(mapJob(raw))
+          continue
+        }
+        // Refresh after reconnect, but never replace a newer SSE or POST result.
+        const current = state.jobs[position]
+        if (reconcile && before.get(raw.id) === current && current.state === 'running') {
+          state.jobs[position] = mapJob(raw)
+        }
+      }
+    } catch { /* The stream stays usable if a snapshot request fails. */ }
+  }
+
   async function initLiveBackend(): Promise<void> {
     if (forceMock) return
     try {
@@ -1292,16 +1319,7 @@ export function createModAVDStore(): ModAVDStore {
     }).catch(() => {})
     apiJson<RawCheckPayload>('GET', '/api/check').then(applyCheck).catch(recordCheckFailure)
     apiJson<RawComponentsPayload>('GET', '/api/components').then(applyComponents).catch(() => { state.componentsLoaded = true })
-    apiJson<RawJob[] | { jobs?: RawJob[] }>('GET', '/api/jobs').then((res) => {
-      const list = Array.isArray(res) ? res : (res?.jobs || [])
-      // The initial snapshot can arrive after SSE updates or accepted POST jobs.
-      const known = new Set(state.jobs.map(({ id }) => id))
-      for (const raw of list) {
-        if (!raw.id || known.has(raw.id)) continue
-        state.jobs.push(mapJob(raw))
-        known.add(raw.id)
-      }
-    }).catch(() => {})
+    void loadJobs(false)
     apiJson<RawUpdatePayload>('GET', '/api/update').then(applyUpdate).catch(() => { state.managerSettings.loaded = true })
     apiJson<RawLocalePayload>('GET', '/api/locale').then((loc) => {
       if (!loc) return
@@ -1313,7 +1331,12 @@ export function createModAVDStore(): ModAVDStore {
     // Live SSE event stream
     try {
       const es = new EventSource('/api/events')
-      es.onopen = () => { state.sseConnected = true }
+      let opened = false
+      es.onopen = () => {
+        state.sseConnected = true
+        if (opened) void loadJobs(true)
+        opened = true
+      }
       es.onerror = () => { state.sseConnected = false }
       es.addEventListener('instances', (ev: MessageEvent<string>) => {
         try { applyLiveList(JSON.parse(ev.data) as RawListPayload) } catch { /* ignore */ }
