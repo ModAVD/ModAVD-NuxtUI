@@ -1,5 +1,6 @@
 import { computed, reactive, type ComputedRef } from 'vue'
 import { openExternalURL } from '../utils/windowHost'
+import type { InstanceSettingsPatch } from './instanceSettings'
 import { instanceProgressPercent, jobProgressPercent } from './progress'
 
 export type SurfaceMaterial = 'glass' | 'frosted'
@@ -322,7 +323,7 @@ export interface ModAVDStore {
   canStopInstance: (inst: Instance, force?: boolean) => boolean
   togglePower: (inst: Instance, force?: boolean) => Promise<void>
   createInstance: (payload: CreateInstancePayload) => Promise<ActionResult>
-  saveInstanceSettings: (inst: Instance) => Promise<ActionResult>
+  saveInstanceSettings: (index: number, patch: InstanceSettingsPatch) => Promise<ActionResult>
   setUpdateSource: (source: UpdateSource) => Promise<void>
   saveCdk: (value: string) => Promise<void>
   checkUpdate: () => Promise<void>
@@ -1540,24 +1541,37 @@ export function createModAVDStore(): ModAVDStore {
     return { ok: true }
   }
 
-  async function saveInstanceSettings(inst: Instance): Promise<ActionResult> {
+  async function saveInstanceSettings(index: number, patch: InstanceSettingsPatch): Promise<ActionResult> {
+    if (Object.keys(patch).length === 0) return { ok: true }
+    const inst = state.instances.find((i) => i.index === index)
+    if (!inst) return { ok: false, error: '实例已不存在' }
     if (!state.liveMode) {
+      if (!state.mockMode) return { ok: false, error: '无法连接管理器，未保存设置' }
+      const { title, ...config } = patch
+      if (title !== undefined) inst.title = title.trim() || inst.name
+      Object.assign(inst.config, config)
       flashNotice(`演示模式：已保存「${inst.title}」的设置`)
       return { ok: true }
     }
     try {
-      await apiJson('PATCH', `/api/instances/${inst.index}`, {
-        title: inst.title,
-        memory_mb: inst.config.memoryMb,
-        cpu: inst.config.cpu,
-        fps: inst.config.fps,
-        resolution: inst.config.resolution,
-        dpi: inst.config.dpiSetting || 0,
-        orientation: inst.config.orientation,
-        app_keepalive: inst.config.appKeepalive,
-        sound: inst.config.sound,
+      const result = await apiJson<{ instance?: RawInstance }>('PATCH', `/api/instances/${index}`, {
+        title: patch.title,
+        memory_mb: patch.memoryMb,
+        cpu: patch.cpu,
+        fps: patch.fps,
+        resolution: patch.resolution,
+        dpi: patch.dpiSetting,
+        orientation: patch.orientation,
+        app_keepalive: patch.appKeepalive,
+        sound: patch.sound,
       })
-      flashNotice(`已保存「${inst.title}」的设置`)
+      // A newer instances event must win over this response; do not replace its runtime data.
+      if (result?.instance?.index === index && state.instances.find((i) => i.index === index) === inst) {
+        const updated = mapInstance(result.instance)
+        inst.title = updated.title
+        Object.assign(inst.config, updated.config)
+      }
+      flashNotice(`已保存「${result?.instance?.title || inst.title}」的设置`)
       return { ok: true }
     } catch (e) {
       const msg = errorMessage(e)

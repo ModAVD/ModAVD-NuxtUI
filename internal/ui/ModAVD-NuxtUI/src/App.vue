@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref, watchEffect } from 'vue'
+import { computed, onMounted, ref, watch, watchEffect } from 'vue'
 import CollectDiagnosticsModal from './components/shared/CollectDiagnosticsModal.vue'
 import ComponentsFetchModal from './components/shared/ComponentsFetchModal.vue'
 import CreateInstanceModal from './components/shared/CreateInstanceModal.vue'
@@ -38,12 +38,16 @@ const initialView: ActiveView = openParam === 'check'
   ? 'diagnostics'
   : (isActiveView(paramView) ? paramView : 'instances')
 const initialDialog = params.get('dialog') || ''
+const selectParam = params.get('select')
+const initialIndex = selectParam !== null && /^\d+$/.test(selectParam) && Number.isSafeInteger(Number(selectParam))
+  ? Number(selectParam)
+  : null
 
 const material = ref<SurfaceMaterial>(initialMaterial)
 const isDark = ref<boolean>(initialTheme)
 const activeView = ref<ActiveView>(initialView)
 const createOpen = ref<boolean>(initialDialog === 'create')
-const settingsOpen = ref<boolean>(initialDialog === 'settings')
+const settingsOpen = ref(false)
 const managerSettingsOpen = ref<boolean>(initialDialog === 'manager-settings' || openParam === 'update')
 const componentsFetchOpen = ref<boolean>(initialDialog === 'components-fetch')
 const componentsFetchPlayStore = ref<boolean>(false)
@@ -59,7 +63,11 @@ const viewerOpen = ref<boolean>(false)
 const viewerTarget = ref<Instance | null>(null)
 
 const store = createModAVDStore()
-const settingsTarget = ref<Instance | null>(store.state.instances[0] ?? null)
+const settingsIndex = ref<number | null>(null)
+const settingsTarget = computed(() => store.state.instances.find((inst) => inst.index === settingsIndex.value) ?? null)
+watch(settingsTarget, (inst) => {
+  if (!inst) settingsOpen.value = false
+})
 
 watchEffect(() => {
   const root = document.documentElement
@@ -86,13 +94,17 @@ watchEffect(() => {
   store.setShotsPaused(anyModal || activeView.value !== 'instances')
 })
 
-onMounted(() => {
+onMounted(async () => {
   initWindowHost()
   syncHostTheme(isDark.value)
-  void store.initLiveBackend()
-  if (params.has('select')) {
-    const idx = Number(params.get('select'))
-    if (Number.isFinite(idx)) store.state.selectedIndex = idx
+  store.state.selectedIndex = initialIndex
+  await store.initLiveBackend()
+  if (initialDialog === 'settings' && !settingsOpen.value) {
+    const target = selectParam === null
+      ? store.state.instances[0]
+      : store.state.instances.find((inst) => inst.index === initialIndex)
+    if (target) openSettings(target)
+    else if (selectParam !== null && !store.state.loadError) store.flashNotice('未找到指定实例，无法打开设置')
   }
 })
 
@@ -103,7 +115,7 @@ function navigate(view: ActiveView): void {
 }
 
 function openSettings(inst: Instance): void {
-  settingsTarget.value = inst
+  settingsIndex.value = inst.index
   settingsOpen.value = true
 }
 
