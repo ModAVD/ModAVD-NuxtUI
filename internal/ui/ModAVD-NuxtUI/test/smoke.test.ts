@@ -53,7 +53,7 @@ test('renders the unified manager in clear glass and frosted materials offline, 
       assert.equal(await page.locator('.workspace-card').first().evaluate((el) => getComputedStyle(el).backdropFilter), 'none')
       const blurredSurfaces = await page.locator('body *').evaluateAll((nodes) =>
         nodes.filter((el) => getComputedStyle(el).backdropFilter !== 'none').length)
-      assert.ok(blurredSurfaces <= (material === 'glass' ? 0 : 1), 'no per-card blur surfaces')
+      assert.equal(blurredSurfaces, 1, 'only the shared navigation may filter the backdrop')
       const nav = page.getByRole('navigation', { name: '工作区导航' })
       await nav.getByRole('button', { name: '问题反馈' }).click()
       assert.equal(await nav.getByRole('button', { name: '问题反馈' }).getAttribute('aria-current'), 'page')
@@ -240,4 +240,64 @@ test('renders live boot progress and restores the card after a rejected start', 
   await page.getByRole('status').filter({ hasText: '测试：后端拒绝开机' }).waitFor()
   assert.equal(rejected, 1)
   await offline.getByRole('button', { name: '开机', exact: true }).waitFor()
+})
+
+test('default liquid glass refracts real backdrop pixels; frosted and reduced-transparency remain available', async (t) => {
+  const server = await preview({
+    configFile: 'vite.config.ts',
+    preview: { host: '127.0.0.1', port: 0, headers: { 'Content-Security-Policy': contentSecurityPolicy } },
+  })
+  const browser = await launchBrowser()
+  t.after(async () => { await browser.close(); await server.close() })
+  const page = await browser.newPage({ viewport: { width: 1080, height: 800 } })
+  const baseUrl = server.resolvedUrls?.local[0]
+  assert.ok(baseUrl)
+  await page.goto(`${baseUrl}?mock=1&theme=light`)
+  const lens = page.locator('.workspace-nav-lens[data-refractive="true"]')
+  await lens.waitFor()
+  assert.equal(await page.evaluate(() => document.documentElement.dataset.material), 'glass')
+  await page.evaluate(() => {
+    document.body.style.backgroundImage = 'repeating-linear-gradient(0deg, #dc180c 0 4px, #0c25dc 4px 8px)'
+  })
+  const box = await lens.boundingBox()
+  assert.ok(box)
+  const clip = { x: Math.ceil(box.x), y: Math.ceil(box.y), width: Math.floor(box.width), height: Math.floor(box.height) }
+  const refracted = await page.screenshot({ clip })
+  const filter = page.locator('#modavd-workspace-lens feDisplacementMap')
+  await filter.evaluate((element) => element.setAttribute('scale', '0'))
+  const flat = await page.screenshot({ clip })
+
+  // An accepted CSS filter string is not evidence of an optical effect. Compare
+  // backdrop pixels with the same tint, layout and SVG graph, but zero displacement.
+  const changed = await page.evaluate(async ([before, after]) => {
+    async function decode(base64: string): Promise<Uint8ClampedArray> {
+      const img = new Image()
+      img.src = 'data:image/png;base64,' + base64
+      await img.decode()
+      const canvas = document.createElement('canvas')
+      canvas.width = img.width
+      canvas.height = img.height
+      const ctx = canvas.getContext('2d')!
+      ctx.drawImage(img, 0, 0)
+      return ctx.getImageData(0, 0, img.width, img.height).data
+    }
+    const a = await decode(before)
+    const b = await decode(after)
+    let changed = 0
+    for (let i = 0; i < a.length; i += 4) {
+      if (Math.abs(a[i] - b[i]) + Math.abs(a[i + 1] - b[i + 1]) + Math.abs(a[i + 2] - b[i + 2]) > 80) changed++
+    }
+    return changed
+  }, [flat.toString('base64'), refracted.toString('base64')])
+  assert.ok(changed > 80, `expected visible refraction, got ${changed} changed pixels`)
+  t.diagnostic(`${changed} backdrop pixels moved under the default lens (versus scale=0)`)
+
+  const cdp = await page.context().newCDPSession(page)
+  await cdp.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-transparency', value: 'reduce' }] })
+  assert.equal(await lens.evaluate((el) => getComputedStyle(el).backdropFilter), 'none')
+  await cdp.send('Emulation.setEmulatedMedia', { features: [] })
+  await cdp.detach()
+  await page.goto(`${baseUrl}?mock=1&material=frosted`)
+  assert.equal(await page.locator('.workspace-nav-lens').evaluate((el) => getComputedStyle(el).backdropFilter), 'blur(6px)')
+  assert.equal(await page.locator('#modavd-workspace-lens').count(), 0)
 })

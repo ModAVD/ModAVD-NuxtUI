@@ -258,7 +258,7 @@ function onSelectLanguage(val: unknown): void {
                 :color="material === 'glass' ? 'primary' : 'neutral'"
                 :variant="material === 'glass' ? 'soft' : 'outline'"
                 :aria-pressed="material === 'glass'"
-                label="通透玻璃"
+                label="液态玻璃"
                 block
                 @click="emit('update:material', 'glass')"
               />

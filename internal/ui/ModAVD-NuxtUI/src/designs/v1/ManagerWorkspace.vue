@@ -249,7 +249,6 @@ function menuItems(inst: Instance): DropdownMenuItem[][] {
             <h1 class="text-xl font-bold tracking-tight text-(--ui-text-highlighted)">模拟器实例</h1>
             <p v-if="state.loaded && !state.loadError" class="mt-0.5 text-xs text-(--ui-text-muted)">显示 {{ filteredInstances.length }} / {{ stats.total }} 台</p>
           </div>
-          <UButton label="新建实例" icon="i-lucide-plus" @click="emit('open-create')" />
         </div>
         <WorkspaceSummary :store="store" />
         <div class="flex flex-wrap items-center justify-between gap-2">

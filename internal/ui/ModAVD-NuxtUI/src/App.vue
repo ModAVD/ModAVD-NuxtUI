@@ -154,6 +154,8 @@ function openViewer(inst: Instance): void {
       :store="store"
       :active-view="activeView"
       :is-dark="isDark"
+      :material="material"
+      @open-create="createOpen = true"
       @navigate="navigate"
       @open-settings="managerSettingsOpen = true"
       @toggle-theme="isDark = !isDark"

@@ -1,6 +1,6 @@
 # ModAVD-NuxtUI
 
-面向 [ModAVD/ModAVD#388](https://github.com/ModAVD/ModAVD/issues/388) 的桌面管理器前端与独立构建工程，基于 **Vue 3 + TypeScript + Nuxt UI v4**。工作台默认使用通透玻璃，可在设置中切换磨砂；两种材质共用同一套界面和功能，支持浅色 / 深色及不透明弹窗。通透模式使用静态高光和透色，不对实例卡片做实时模糊。
+面向 [ModAVD/ModAVD#388](https://github.com/ModAVD/ModAVD/issues/388) 的桌面管理器前端与独立构建工程，基于 **Vue 3 + TypeScript + Nuxt UI v4**。工作台默认使用液态玻璃，可在设置中切换磨砂；两种材质共用同一套界面和功能，支持浅色 / 深色及不透明弹窗。Chromium 内的共用导航用单层 SVG 位移图在边缘折射实时背景，位移图只在导航尺寸变化时生成。实例卡片不做实时滤镜；不支持的浏览器使用无折射的可读材质，系统降低透明度偏好会关闭折射和模糊。
 
 在 `internal/ui/ModAVD-NuxtUI` 用 PowerShell 7 运行以下命令（构建使用 Node.js 和 `package.json` 指定的 pnpm）：
 
@@ -10,7 +10,7 @@ pnpm dev
 ```
 
 打开 [本地预览](http://127.0.0.1:5177/dev/nuxtui/)。支持通过 URL 参数控制视图与风格：
-- `?material=glass`（通透玻璃）或 `?material=frosted`（磨砂）。旧预览参数 `?design=v1-glass` / `?design=v1` 仍分别映射到这两种材质。
+- `?material=glass`（液态玻璃）或 `?material=frosted`（磨砂）。旧预览参数 `?design=v1-glass` / `?design=v1` 仍分别映射到这两种材质。
 - `?theme=light` / `?theme=dark`
 - `?view=instances` / `diagnostics` / `activity`
 - `?mock=1`：在本地开发/静态预览下加载演示数据（生产模式默认 0 假数据，直接读取 Go 后端真实接口）
