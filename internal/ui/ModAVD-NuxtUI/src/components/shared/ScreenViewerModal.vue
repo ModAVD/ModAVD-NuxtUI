@@ -26,7 +26,11 @@ let timer: ReturnType<typeof setTimeout> | null = null
 let activeSeq = 0
 let frameTimestamps: number[] = []
 
-const isOnline = computed(() => props.instance?.status === 'online')
+// The dialog was opened from a snapshot that SSE may have since replaced.
+const liveInstance = computed(() => props.store.state.liveMode
+  ? props.store.state.instances.find((inst) => inst.index === props.instance?.index)
+  : props.instance)
+const isOnline = computed(() => liveInstance.value?.status === 'online' && !liveInstance.value.stopping)
 
 watch(targetFps, (v) => {
   const clamped = Math.min(30, Math.max(2, Math.round(Number(v) || 15)))
@@ -64,10 +68,10 @@ async function pumpFrame(seq: number): Promise<void> {
         credentials: 'same-origin',
         cache: 'no-store',
       })
-      if (seq !== activeSeq) return
+      if (seq !== activeSeq || !isOnline.value) return
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
       const blob = await res.blob()
-      if (seq !== activeSeq) return
+      if (seq !== activeSeq || !isOnline.value) return
       const nextUrl = URL.createObjectURL(blob)
       revokeFrame()
       frameUrl.value = nextUrl

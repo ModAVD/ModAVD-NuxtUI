@@ -28,8 +28,8 @@ const emit = defineEmits<{
 }>()
 
 const {
-  state, stats, filteredInstances, flashNotice, setViewMode,
-  refreshCheck, togglePower, openCollectFolder, copyReportConfig, compactDisk, copyGsfId, formatUptime,
+  state, stats, filteredInstances, selectedInstance, flashNotice, setViewMode,
+  refreshCheck, canStopInstance, togglePower, openCollectFolder, copyReportConfig, compactDisk, copyGsfId, formatUptime,
 } = props.store
 
 const copiedIndex = ref(-1)
@@ -103,8 +103,8 @@ async function copyAdb(inst: Instance): Promise<void> {
   }, 1500)
 }
 
-function statusMeta(status: InstanceStatus, stopping = false): { label: string; color: BadgeColor; dot: string } {
-  if (stopping) return { label: '关机中', color: 'warning', dot: 'bg-amber-500' }
+function statusMeta(status: InstanceStatus, stopping = false, closingItself = false): { label: string; color: BadgeColor; dot: string } {
+  if (stopping) return { label: closingItself ? '等待退出' : '关机中', color: 'warning', dot: 'bg-amber-500' }
   if (status === 'online') return { label: '运行中', color: 'success', dot: 'bg-emerald-500' }
   if (status === 'starting') return { label: '开机中', color: 'warning', dot: 'bg-amber-500' }
   if (status === 'creating') return { label: '新建中', color: 'warning', dot: 'bg-amber-500' }
@@ -167,7 +167,7 @@ function menuItems(inst: Instance): DropdownMenuItem[][] {
           : []),
       ]
   const powerItems: DropdownMenuItem[] = [
-    ...(!inst.stopping && (inst.status === 'online' || inst.status === 'starting')
+    ...(canStopInstance(inst)
       ? [
           {
             label: '关机',
@@ -176,13 +176,14 @@ function menuItems(inst: Instance): DropdownMenuItem[][] {
           } satisfies DropdownMenuItem,
         ]
       : []),
-    // #370: force stop is available only while an existing instance is active.
-    ...(!inst.stopping && (inst.status === 'online' || inst.status === 'starting') ? [{
+    // An unresponsive guest can be force-stopped, but never interrupt an active stop job.
+    ...(inst.stopping || inst.status === 'online' || inst.status === 'starting' ? [{
       label: '强制关机',
       description: '除非卡死，不建议用',
       title: '不等安卓关机，直接结束模拟器；关机后写的数据可能丢，下次开机可能多做一遍磁盘检查',
       icon: 'i-lucide-zap',
       color: 'error',
+      disabled: !canStopInstance(inst, true),
       onSelect: () => { void togglePower(inst, true) },
     } satisfies DropdownMenuItem] : []),
   ]
@@ -244,11 +245,13 @@ function menuItems(inst: Instance): DropdownMenuItem[][] {
 
       <!-- VIEW 1: INSTANCES WORKBENCH -->
       <template v-if="activeView === 'instances'">
-        <div class="flex flex-wrap items-start justify-between gap-3">
+        <div class="workspace-hero flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h1 class="text-xl font-bold tracking-tight text-(--ui-text-highlighted)">模拟器实例</h1>
-            <p v-if="state.loaded && !state.loadError" class="mt-0.5 text-xs text-(--ui-text-muted)">显示 {{ filteredInstances.length }} / {{ stats.total }} 台</p>
+            <p class="workspace-eyebrow">实例管理</p>
+            <h1 class="text-2xl font-bold tracking-tight text-(--ui-text-highlighted)">模拟器实例</h1>
+            <p v-if="state.loaded && !state.loadError" class="mt-1 text-xs text-(--ui-text-muted)">显示 {{ filteredInstances.length }} / {{ stats.total }} 台</p>
           </div>
+          <UButton label="新建实例" icon="i-lucide-plus" class="rounded-lg px-3.5" @click="emit('open-create')" />
         </div>
         <WorkspaceSummary :store="store" />
         <div class="flex flex-wrap items-center justify-between gap-2">
@@ -372,107 +375,150 @@ function menuItems(inst: Instance): DropdownMenuItem[][] {
         <!-- LIST VIEW (#376 #377 #315 #305) -->
         <div
           v-else-if="state.viewMode === 'list'"
-          class="workspace-panel divide-y divide-(--ui-border-muted) overflow-hidden rounded-xl border border-(--ui-border) bg-(--ui-bg-elevated) shadow-xs"
+          class="workspace-console-grid"
         >
-          <div
-            v-for="inst in filteredInstances"
-            :key="inst.index"
-            class="flex flex-wrap items-center justify-between gap-3 px-4 py-3 transition-colors hover:bg-(--ui-bg-muted)/60"
-          >
-            <div class="flex min-w-0 flex-1 items-center gap-3">
-              <div class="flex size-9 shrink-0 items-center justify-center rounded-xl border border-(--ui-border) bg-(--ui-bg-muted) font-mono text-xs font-bold text-(--ui-text-highlighted)">
-                {{ inst.index }}
-              </div>
-              <div class="min-w-0 flex-1">
-                <div class="flex flex-wrap items-center gap-1.5">
-                  <h2
-                    class="truncate text-sm font-semibold text-(--ui-text-highlighted)"
-                    :title="`编号 ${inst.index} · ${inst.name}`"
-                  >
-                    {{ inst.title }}
-                  </h2>
-                  <!-- #315: Plain letter G badge for Play Store -->
-                  <span
-                    v-if="inst.playStore"
-                    title="已装 Google Play 商店"
-                    aria-label="已装 Google Play 商店"
-                    class="inline-flex size-4.5 items-center justify-center rounded-md bg-(--ui-primary)/12 text-[11px] font-bold leading-none text-(--ui-primary) select-none"
-                  >
-                    G
-                  </span>
-                  <span
-                    v-if="inst.kernelsu"
-                    title="已启用 KernelSU"
-                    aria-label="已启用 KernelSU"
-                    class="inline-flex items-center justify-center rounded-md bg-violet-500/12 px-1.5 py-0.5 font-mono text-[10px] font-bold leading-none text-violet-600 select-none dark:text-violet-400"
-                  >
-                    KSU
-                  </span>
-                  <button
-                    v-if="inst.adbPort > 0"
-                    type="button"
-                    :title="`ADB ${inst.adb}（点击复制）`"
-                    :aria-label="`复制 ADB 地址 ${inst.adb}`"
-                    class="inline-flex size-4.5 shrink-0 cursor-pointer items-center justify-center rounded-md bg-(--ui-bg-muted) text-(--ui-text-toned) transition-colors hover:bg-(--ui-primary)/15 hover:text-(--ui-primary)"
-                    @click="copyAdb(inst)"
-                  >
-                    <UIcon :name="copiedIndex === inst.index ? 'i-lucide-check' : 'i-lucide-bot'" class="size-3" />
-                  </button>
-                  <UBadge v-if="inst.headless" color="neutral" variant="soft" size="xs">无头</UBadge>
-                  <UBadge v-if="inst.diagMode" color="warning" variant="subtle" size="xs">诊断模式</UBadge>
-                  <UBadge :color="statusMeta(inst.status, inst.stopping).color" variant="soft" size="xs">
-                    <span class="mr-1 inline-block size-1.5 rounded-full" :class="statusMeta(inst.status, inst.stopping).dot" />
-                    {{ statusMeta(inst.status, inst.stopping).label }}
-                  </UBadge>
-                  <UBadge
-                    v-if="inst.proxy.enabled"
-                    :color="inst.proxy.health === 'err' ? 'error' : 'success'"
-                    variant="subtle"
-                    size="xs"
-                    icon="i-lucide-globe"
-                  >
-                    {{ inst.proxy.health === 'err' ? '代理断开' : `代理 ${inst.proxy.apps.length} 应用` }}
-                  </UBadge>
-                </div>
-                <div class="mt-0.5 flex flex-wrap items-center gap-2 text-xs text-(--ui-text-muted)">
-                  <span>{{ inst.config.memoryMb / 1024 }} GB · {{ inst.config.cpu }} 核 · {{ inst.config.fps }} Hz · 占 {{ inst.disk.usedGb }} GB</span>
-                  <span v-if="inst.status === 'online' && !inst.stopping">已运行 {{ formatUptime(inst.uptimeMin) }}</span>
-                </div>
-              </div>
+          <section class="workspace-panel divide-y divide-(--ui-border-muted) overflow-hidden rounded-xl border border-(--ui-border)" aria-label="实例列表">
+            <div class="flex items-center justify-between gap-3 px-3.5 py-2.5 sm:px-4">
+              <h2 class="text-xs font-semibold text-(--ui-text-toned)">实例列表</h2>
+              <span class="text-xs text-(--ui-text-muted)">{{ filteredInstances.length }} 台</span>
             </div>
+            <div
+              v-for="inst in filteredInstances"
+              :key="inst.index"
+              class="workspace-instance-row flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 sm:flex-nowrap sm:px-4"
+              :data-selected="selectedInstance?.index === inst.index"
+            >
+              <div class="flex min-w-40 flex-1 items-center gap-2.5">
+                <div class="flex size-8 shrink-0 items-center justify-center rounded-lg bg-(--ui-bg-muted) font-mono text-xs font-semibold text-(--ui-text-highlighted)">
+                  {{ inst.index }}
+                </div>
+                <div class="min-w-0 flex-1">
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <h2
+                      class="truncate text-sm font-semibold text-(--ui-text-highlighted)"
+                    >
+                      <button
+                        type="button"
+                        class="workspace-instance-select block max-w-full truncate text-left"
+                        :title="`编号 ${inst.index} · ${inst.name}`"
+                        :aria-pressed="selectedInstance?.index === inst.index"
+                        @click="state.selectedIndex = inst.index"
+                      >{{ inst.title }}</button>
+                    </h2>
+                    <!-- #315: Plain letter G badge for Play Store -->
+                    <span
+                      v-if="inst.playStore"
+                      title="已装 Google Play 商店"
+                      aria-label="已装 Google Play 商店"
+                      class="inline-flex size-4.5 items-center justify-center rounded-md bg-(--ui-primary)/12 text-[11px] font-bold leading-none text-(--ui-primary) select-none"
+                    >
+                      G
+                    </span>
+                    <span
+                      v-if="inst.kernelsu"
+                      title="已启用 KernelSU"
+                      aria-label="已启用 KernelSU"
+                      class="inline-flex items-center justify-center rounded-md bg-violet-500/12 px-1.5 py-0.5 font-mono text-[10px] font-bold leading-none text-violet-600 select-none dark:text-violet-400"
+                    >
+                      KSU
+                    </span>
+                    <button
+                      v-if="inst.adbPort > 0"
+                      type="button"
+                      :title="`ADB ${inst.adb}（点击复制）`"
+                      :aria-label="`复制 ADB 地址 ${inst.adb}`"
+                      class="inline-flex size-4.5 shrink-0 cursor-pointer items-center justify-center rounded-md bg-(--ui-bg-muted) text-(--ui-text-toned) transition-colors hover:bg-(--ui-primary)/15 hover:text-(--ui-primary)"
+                      @click="copyAdb(inst)"
+                    >
+                      <UIcon :name="copiedIndex === inst.index ? 'i-lucide-check' : 'i-lucide-bot'" class="size-3" />
+                    </button>
+                    <UBadge v-if="inst.headless" color="neutral" variant="soft" size="xs">无头</UBadge>
+                    <UBadge v-if="inst.diagMode" color="warning" variant="subtle" size="xs">诊断模式</UBadge>
+                    <UBadge :color="statusMeta(inst.status, inst.stopping, inst.closingItself).color" variant="soft" size="xs">
+                      <span class="mr-1 inline-block size-1.5 rounded-full" :class="statusMeta(inst.status, inst.stopping, inst.closingItself).dot" />
+                      {{ statusMeta(inst.status, inst.stopping, inst.closingItself).label }}
+                    </UBadge>
+                    <UBadge
+                      v-if="inst.proxy.enabled"
+                      :color="inst.proxy.health === 'err' ? 'error' : 'success'"
+                      variant="subtle"
+                      size="xs"
+                      icon="i-lucide-globe"
+                    >
+                      {{ inst.proxy.health === 'err' ? '代理断开' : `代理 ${inst.proxy.apps.length} 应用` }}
+                    </UBadge>
+                  </div>
+                  <div class="mt-0.5 flex flex-wrap items-center gap-2 text-xs text-(--ui-text-muted)">
+                    <span>{{ inst.config.memoryMb / 1024 }} GB · {{ inst.config.cpu }} 核 · {{ inst.config.fps }} Hz · 占 {{ inst.disk.usedGb }} GB</span>
+                    <span v-if="inst.status === 'online' && !inst.stopping">已运行 {{ formatUptime(inst.uptimeMin) }}</span>
+                  </div>
+                </div>
+              </div>
 
-            <div class="flex shrink-0 items-center gap-1.5">
-              <UButton
-                v-if="inst.status === 'online' && !inst.stopping"
-                size="xs"
-                color="neutral"
-                variant="outline"
-                icon="i-lucide-monitor"
-                label="画面"
-                @click="emit('open-viewer', inst)"
-              />
-              <UButton
-                size="xs"
-                :color="inst.status === 'online' ? 'neutral' : 'primary'"
-                :variant="inst.status === 'online' ? 'soft' : 'solid'"
-                :icon="inst.status === 'online' ? 'i-lucide-square' : 'i-lucide-play'"
-                :label="inst.stopping ? '关机中' : (inst.status === 'online' ? '关机' : '开机')"
-                :disabled="inst.stopping || (inst.status !== 'online' && inst.status !== 'offline')"
-                @click="togglePower(inst)"
-              />
-              <UButton
-                size="xs"
-                color="neutral"
-                variant="outline"
-                icon="i-lucide-settings"
-                label="设置"
-                @click="emit('open-settings', inst)"
-              />
-              <UDropdownMenu :items="menuItems(inst)">
-                <UButton size="xs" color="neutral" variant="ghost" square icon="i-lucide-more-horizontal" aria-label="更多操作" />
-              </UDropdownMenu>
+              <div class="flex shrink-0 items-center gap-1.5">
+                <UButton
+                  v-if="inst.status === 'online' && !inst.stopping"
+                  size="xs"
+                  color="neutral"
+                  variant="ghost"
+                  square
+                  icon="i-lucide-monitor"
+                  aria-label="画面"
+                  title="打开实时画面"
+                  @click="emit('open-viewer', inst)"
+                />
+                <UButton
+                  size="xs"
+                  :color="inst.status === 'online' ? 'neutral' : 'primary'"
+                  :variant="inst.status === 'online' ? 'soft' : 'solid'"
+                  :icon="inst.status === 'online' ? 'i-lucide-square' : 'i-lucide-play'"
+                  :label="inst.stopping ? '关机中' : (inst.status === 'online' ? '关机' : '开机')"
+                  :disabled="inst.stopping || (inst.status !== 'online' && inst.status !== 'offline')"
+                  @click="togglePower(inst)"
+                />
+                <UButton
+                  size="xs"
+                  color="neutral"
+                  variant="ghost"
+                  square
+                  icon="i-lucide-settings"
+                  aria-label="设置"
+                  title="实例设置"
+                  @click="emit('open-settings', inst)"
+                />
+                <UDropdownMenu :items="menuItems(inst)">
+                  <UButton size="xs" color="neutral" variant="ghost" square icon="i-lucide-more-horizontal" aria-label="更多操作" />
+                </UDropdownMenu>
+              </div>
             </div>
-          </div>
+          </section>
+
+          <aside v-if="selectedInstance" class="workspace-panel min-w-0 overflow-hidden rounded-xl border border-(--ui-border)" aria-label="所选实例概览">
+            <div class="space-y-1 px-4 pt-4 pb-3">
+              <p class="workspace-eyebrow">所选实例</p>
+              <div class="flex min-w-0 items-center justify-between gap-2">
+                <h2 class="truncate text-base font-semibold text-(--ui-text-highlighted)" :title="selectedInstance.title">{{ selectedInstance.title }}</h2>
+                <UBadge :color="statusMeta(selectedInstance.status, selectedInstance.stopping, selectedInstance.closingItself).color" variant="soft" size="xs" class="shrink-0">
+                  {{ statusMeta(selectedInstance.status, selectedInstance.stopping, selectedInstance.closingItself).label }}
+                </UBadge>
+              </div>
+            </div>
+            <div class="mx-3.5 overflow-hidden rounded-lg border border-(--ui-border-muted)">
+              <ScreenPreview :instance="selectedInstance" compact clickable @activate="onCardScreenActivate(selectedInstance)" />
+            </div>
+            <dl class="mx-4 grid grid-cols-3 gap-2 border-b border-(--ui-border-muted) py-3.5 text-xs">
+              <div><dt class="text-(--ui-text-muted)">内存</dt><dd class="mt-1 font-semibold">{{ selectedInstance.config.memoryMb / 1024 }} GB</dd></div>
+              <div><dt class="text-(--ui-text-muted)">CPU</dt><dd class="mt-1 font-semibold">{{ selectedInstance.config.cpu }} 核</dd></div>
+              <div><dt class="text-(--ui-text-muted)">数据盘占用</dt><dd class="mt-1 font-semibold">{{ selectedInstance.disk.usedGb }} GB</dd></div>
+            </dl>
+            <p v-if="selectedInstance.closingItself && canStopInstance(selectedInstance, true)" class="px-4 pt-3 text-xs text-(--ui-text-muted)">
+              如实例迟迟未退出，可在该行的「更多操作」里选择强制关机。
+            </p>
+            <div class="flex flex-wrap gap-2 px-4 py-3">
+              <UButton color="neutral" variant="soft" size="sm" icon="i-lucide-settings" label="实例设置" @click="emit('open-settings', selectedInstance)" />
+              <UButton v-if="selectedInstance.adb" color="neutral" variant="ghost" size="sm" icon="i-lucide-copy" label="复制 ADB" @click="copyAdb(selectedInstance)" />
+            </div>
+          </aside>
         </div>
 
         <!-- CARD GRID (#435 #430: compact card, click screen to boot/view, robot ADB in title, ⋯ on config row) -->
@@ -572,9 +618,9 @@ function menuItems(inst: Instance): DropdownMenuItem[][] {
                         <UBadge v-if="inst.headless" color="neutral" variant="soft" size="xs">无头</UBadge>
                         <UBadge v-if="inst.diagMode" color="warning" variant="subtle" size="xs">诊断模式</UBadge>
                       </div>
-                      <UBadge :color="statusMeta(inst.status, inst.stopping).color" variant="soft" size="sm" class="shrink-0">
-                        <span class="mr-1 inline-block size-1.5 rounded-full" :class="statusMeta(inst.status, inst.stopping).dot" />
-                        {{ statusMeta(inst.status, inst.stopping).label }}
+                      <UBadge :color="statusMeta(inst.status, inst.stopping, inst.closingItself).color" variant="soft" size="sm" class="shrink-0">
+                        <span class="mr-1 inline-block size-1.5 rounded-full" :class="statusMeta(inst.status, inst.stopping, inst.closingItself).dot" />
+                        {{ statusMeta(inst.status, inst.stopping, inst.closingItself).label }}
                       </UBadge>
                     </div>
 

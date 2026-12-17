@@ -57,6 +57,7 @@ export interface Instance {
   sceneHud: string
   status: InstanceStatus
   stopping?: boolean
+  closingItself?: boolean
   headless: boolean
   diagMode: boolean
   bootProgress: number
@@ -312,11 +313,13 @@ export interface ModAVDStore {
   state: ModAVDState
   stats: ComputedRef<ModAVDStats>
   filteredInstances: ComputedRef<Instance[]>
+  selectedInstance: ComputedRef<Instance | null>
   flashNotice: (text: string) => void
   setShotsPaused: (paused: boolean) => void
   setViewMode: (mode: ViewMode) => void
   initLiveBackend: () => Promise<void>
   refreshCheck: (force?: boolean) => Promise<void>
+  canStopInstance: (inst: Instance, force?: boolean) => boolean
   togglePower: (inst: Instance, force?: boolean) => Promise<void>
   createInstance: (payload: CreateInstancePayload) => Promise<ActionResult>
   saveInstanceSettings: (inst: Instance) => Promise<ActionResult>
@@ -369,6 +372,7 @@ interface RawInstance {
   running?: boolean
   window?: boolean
   busy?: string
+  closing_itself?: boolean
   diagnostics?: boolean
   creation?: string
   creation_progress?: number
@@ -655,6 +659,8 @@ function mapInstance(
     scene: '',
     sceneHud: '',
     status,
+    stopping: raw.busy === 'stopping',
+    closingItself: raw.busy === 'stopping' && raw.closing_itself === true,
     headless: Boolean(raw.running && raw.window === false),
     diagMode: !!raw.diagnostics,
     bootProgress: realProgress,
@@ -846,9 +852,9 @@ export function createModAVDStore(): ModAVDStore {
   const savedViewMode = (() => {
     try {
       const v = localStorage.getItem('modavd.viewMode')
-      return v === 'list' ? 'list' : 'card'
+      return v === 'card' ? 'card' : 'list'
     } catch {
-      return 'card'
+      return 'list'
     }
   })() as ViewMode
 
@@ -911,6 +917,7 @@ export function createModAVDStore(): ModAVDStore {
   })
 
   const proxyMarks = new Map<number, RawProxyMark>()
+  const stopRequests = reactive(new Set<number>())
 
   // #361: Per-instance screenshot scheduler (SHM 1s focused / 2.5s unfocused; ADB 5s focused / paused unfocused; paused on modal/hidden)
   interface ShotTracker {
@@ -984,8 +991,9 @@ export function createModAVDStore(): ModAVDStore {
 
   function tickScreenshots(): void {
     if (!state.liveMode || document.hidden || shotsPaused) return
+    const listSelection = state.viewMode === 'list' ? selectedInstance.value?.index : undefined
     for (const inst of state.instances) {
-      if (inst.status === 'online' && !inst.stopping) {
+      if (inst.status === 'online' && !inst.stopping && (state.viewMode !== 'list' || inst.index === listSelection)) {
         void pullInstanceShot(inst)
       } else {
         dropInstanceShot(inst.index)
@@ -1051,14 +1059,12 @@ export function createModAVDStore(): ModAVDStore {
       const stopping = raw.busy === 'stopping'
       const keepShot = raw.status === 'online' && raw.busy !== 'starting' && !stopping
       if (keepShot) retainedShots.add(raw.index)
-      const inst = mapInstance(
+      return mapInstance(
         raw,
         keepShot ? (prev?.shotUrl || '') : '',
         keepShot ? (prev?.shotSource || '') : '',
         proxyMarks.get(raw.index) || null,
       )
-      inst.stopping = stopping
-      return inst
     })
     for (const index of shotTrackers.keys()) {
       if (!retainedShots.has(index)) dropInstanceShot(index)
@@ -1409,15 +1415,47 @@ export function createModAVDStore(): ModAVDStore {
     })
   })
 
-  async function togglePower(inst: Instance, force = false): Promise<void> {
+  const selectedInstance = computed(() =>
+    filteredInstances.value.find((inst) => inst.index === state.selectedIndex) ?? filteredInstances.value[0] ?? null,
+  )
+
+  function hasStopRequest(index: number): boolean {
+    return stopRequests.has(index) || state.jobs.some(
+      (job) => job.instanceIndex === index && job.state === 'running' && job.kind === 'stop',
+    )
+  }
+
+  function canStopInstance(inst: Instance, force = false): boolean {
+    if (hasStopRequest(inst.index)) return false
+    if (!inst.stopping) return inst.status === 'online' || inst.status === 'starting'
+    // closing_itself means no process owns the stop lock. Keep force-stop for an
+    // unresponsive guest, but not while this page has another conflicting job.
+    return force && inst.closingItself === true && !state.jobs.some(
+      (job) => job.instanceIndex === inst.index && job.state === 'running' && job.kind !== 'start',
+    )
+  }
+
+  async function togglePower(clicked: Instance, force = false): Promise<void> {
+    // A menu action can outlive the SSE snapshot it was rendered from.
+    const inst = state.instances.find((item) => item.index === clicked.index)
+    if (!inst) return
+    const stop = force || inst.stopping || inst.status === 'online' || inst.status === 'starting'
+    if (stop ? !canStopInstance(inst, force) : hasStopRequest(inst.index)) return
     if (state.liveMode) {
       // Keep the previous object values so an immediately rejected start cannot
       // strand this card in the optimistic starting state.
       const previous = { status: inst.status, bootProgress: inst.bootProgress, bootStep: inst.bootStep }
       try {
-        if (inst.status === 'online' || inst.status === 'starting' || force) {
-          await apiJson('POST', `/api/instances/${inst.index}/stop`, { force })
-          flashNotice(`${inst.title} 已发起${force ? '强制' : ''}关机`)
+        if (stop) {
+          stopRequests.add(inst.index)
+          try {
+            const job = await apiJson<RawJob>('POST', `/api/instances/${inst.index}/stop`, { force })
+            // Keep a newer SSE job state when it arrived before the POST response.
+            if (job?.id && !state.jobs.some((item) => item.id === job.id)) upsertRawJob(job)
+            flashNotice(`${inst.title} 已发起${force ? '强制' : ''}关机`)
+          } finally {
+            stopRequests.delete(inst.index)
+          }
         } else if (inst.status === 'offline') {
           inst.status = 'starting'
           inst.bootProgress = 0
@@ -1431,7 +1469,7 @@ export function createModAVDStore(): ModAVDStore {
       }
       return
     }
-    if (inst.status === 'online' || inst.status === 'starting' || force) {
+    if (stop) {
       inst.status = 'offline'
       inst.pid = 0
       inst.uptimeMin = 0
@@ -2088,11 +2126,13 @@ export function createModAVDStore(): ModAVDStore {
     state,
     stats,
     filteredInstances,
+    selectedInstance,
     flashNotice,
     setShotsPaused,
     setViewMode,
     initLiveBackend,
     refreshCheck,
+    canStopInstance,
     togglePower,
     createInstance,
     saveInstanceSettings,

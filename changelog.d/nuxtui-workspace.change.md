@@ -1,2 +1,2 @@
-统一 NuxtUI 的实例、问题反馈与活动工作区，修正启动百分比，默认启用带边缘折射的液态玻璃导航，并改善窄窗口操作。
-Unify the NuxtUI instance, diagnostics, and activity workspaces, correct boot percentages, default to edge-refracting liquid glass navigation, and improve narrow-window controls.
+统一 NuxtUI 工作台，默认使用紧凑实例列表和单实例预览，保留卡片切换；标题栏使用液态玻璃导航，并修正启动百分比。
+Unify the NuxtUI workspace, default to a compact instance list with a single selected preview, keep the card view available, and correct boot percentages.

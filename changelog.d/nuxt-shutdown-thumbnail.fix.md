@@ -1,2 +1,2 @@
-实例开始关机时，NuxtUI 停止刷新卡片缩略图并清除陈旧画面。
-NuxtUI stops refreshing and clears the stale card thumbnail as an instance starts shutting down.
+NuxtUI 在实例停止时暂停取帧并清除旧画面；客体无响应且没有关机任务时仍可强制关机。
+NuxtUI stops fetching frames and clears stale images when an instance is stopping; users can still force-stop an unresponsive guest if no shutdown is in progress.

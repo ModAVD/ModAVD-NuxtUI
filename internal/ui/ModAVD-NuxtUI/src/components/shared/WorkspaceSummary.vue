@@ -18,14 +18,14 @@ const items = computed(() => {
   <dl
     v-if="store.state.loaded && !store.state.loadError"
     aria-label="工作区概况"
-    class="grid grid-cols-2 gap-px overflow-hidden rounded-xl border border-(--ui-border) bg-(--ui-border) text-xs sm:grid-cols-4"
+    class="workspace-metrics grid grid-cols-2 overflow-hidden rounded-xl border border-(--ui-border-muted) text-xs sm:grid-cols-4"
   >
-    <div v-for="item in items" :key="item.label" class="min-w-0 bg-(--ui-bg-elevated) px-3 py-2.5" :title="item.hint || undefined">
+    <div v-for="item in items" :key="item.label" class="workspace-metric flex min-w-0 flex-wrap items-baseline gap-x-2 px-3 py-2" :title="item.hint || undefined">
       <dt class="flex items-center gap-1.5 text-(--ui-text-muted)">
         <UIcon :name="item.icon" class="size-3.5 shrink-0" />
         {{ item.label }}
       </dt>
-      <dd class="mt-0.5 truncate font-semibold tabular-nums text-(--ui-text-highlighted)">
+      <dd class="min-w-0 truncate font-semibold tabular-nums text-(--ui-text-highlighted)">
         {{ item.value }}
       </dd>
     </div>

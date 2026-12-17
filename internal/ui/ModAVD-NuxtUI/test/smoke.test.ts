@@ -26,6 +26,9 @@ test('renders the unified manager in clear glass and frosted materials offline, 
   page.setDefaultTimeout(10000)
   page.setDefaultNavigationTimeout(25000)
   await page.context().grantPermissions(['clipboard-read', 'clipboard-write'])
+  await page.addInitScript(() => {
+    if (!localStorage.getItem('modavd.viewMode')) localStorage.setItem('modavd.viewMode', 'card')
+  })
 
   const externalRequests: string[] = []
   const scriptErrors: string[] = []
@@ -230,6 +233,7 @@ test('renders live boot progress and restores the card after a rejected start', 
     return route.fulfill({ json: {} })
   })
   await page.goto(baseUrl)
+  await page.getByRole('button', { name: '卡片', exact: true }).click()
   const starting = page.locator('article').filter({ has: page.getByRole('heading', { name: '启动中实例' }) })
   await starting.getByText('正在开机 · 68%').waitFor()
   assert.equal(await starting.getByText('680%', { exact: false }).count(), 0)
@@ -303,4 +307,60 @@ test('default liquid glass refracts real backdrop pixels; frosted and reduced-tr
   await page.goto(`${baseUrl}?mock=1&material=frosted`)
   assert.equal(await page.locator('.workspace-nav-lens').evaluate((el) => getComputedStyle(el).backdropFilter), 'blur(6px)')
   assert.equal(await page.locator('filter[id^="ag-"]').count(), 0)
+})
+
+test('a fresh desktop opens the instance console and fetches only its selected preview', async (t) => {
+  const server = await preview({
+    configFile: 'vite.config.ts',
+    preview: { host: '127.0.0.1', port: 0, headers: { 'Content-Security-Policy': contentSecurityPolicy } },
+  })
+  const browser = await launchBrowser()
+  t.after(async () => { await browser.close(); await server.close() })
+  const page = await browser.newPage({ viewport: { width: 1200, height: 800 } })
+  await page.clock.install()
+  const baseUrl = server.resolvedUrls?.local[0]
+  assert.ok(baseUrl)
+  const requests: number[] = []
+  await page.route('**/api/**', async (route) => {
+    const path = new URL(route.request().url()).pathname
+    if (path === '/api/instances') return route.fulfill({ json: { instances: [
+      { index: 1, title: '实例 A', status: 'online', running: true },
+      { index: 2, title: '实例 B', status: 'online', running: true },
+      { index: 3, title: '实例 C', status: 'online', running: true },
+    ] } })
+    const shot = path.match(/^\/api\/instances\/(\d+)\/screenshot$/)
+    if (shot) {
+      requests.push(Number(shot[1]))
+      return route.fulfill({ status: 204 })
+    }
+    if (path === '/api/events') return route.fulfill({ contentType: 'text/event-stream', body: '' })
+    return route.fulfill({ json: {} })
+  })
+  async function waitForPreview(index: number): Promise<void> {
+    if (requests.includes(index)) return
+    const response = page.waitForResponse((res) => res.url().endsWith(`/api/instances/${index}/screenshot`), { timeout: 10000 })
+    await Promise.all([response, page.clock.runFor(1250)])
+  }
+  await page.goto(baseUrl)
+  const overview = page.getByRole('complementary', { name: '所选实例概览' })
+  await overview.getByRole('heading', { name: '实例 A' }).waitFor()
+  await waitForPreview(1)
+  assert.deepEqual([...new Set(requests)], [1])
+
+  await page.getByRole('button', { name: '实例 B', exact: true }).press('Enter')
+  await overview.getByRole('heading', { name: '实例 B' }).waitFor()
+  await waitForPreview(2)
+  assert.deepEqual([...new Set(requests)], [1, 2])
+
+  await page.getByRole('textbox', { name: '搜索模拟器实例' }).fill('实例 C')
+  await overview.getByRole('heading', { name: '实例 C' }).waitFor()
+  await waitForPreview(3)
+  assert.deepEqual([...new Set(requests)], [1, 2, 3])
+  await page.getByRole('textbox', { name: '搜索模拟器实例' }).clear()
+
+  await page.getByRole('button', { name: '卡片', exact: true }).click()
+  assert.equal(await page.locator('article').count(), 3)
+  assert.equal(await overview.count(), 0)
+  await page.reload()
+  assert.equal(await page.getByRole('button', { name: '卡片', exact: true }).getAttribute('aria-pressed'), 'true')
 })
