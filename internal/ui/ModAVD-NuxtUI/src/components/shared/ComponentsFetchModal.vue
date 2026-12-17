@@ -27,11 +27,14 @@ const source = ref<ComponentSource>('auto')
 const customUrlsText = ref('')
 const playStore = ref(false)
 const accepted = ref(false)
+const loadingSource = ref(false)
 const loadingLicense = ref(false)
 const submitting = ref(false)
 const licenseText = ref('')
 const licenseSource = ref('')
 const licenseSha256 = ref('')
+const loadedKey = ref('')
+let licenseRevision = 0
 const errorMsg = ref('')
 
 const parsedUrls = computed(() =>
@@ -41,63 +44,93 @@ const parsedUrls = computed(() =>
     .filter(Boolean),
 )
 
+const licenseKey = computed(() =>
+  JSON.stringify([source.value, source.value === 'custom' ? parsedUrls.value : []]),
+)
+const hasCurrentLicense = computed(() =>
+  Boolean(licenseText.value)
+  && /^[a-f0-9]{64}$/i.test(licenseSha256.value)
+  && loadedKey.value === licenseKey.value,
+)
 const canSubmit = computed(() =>
-  !loadingLicense.value
-  && !submitting.value
-  && accepted.value
-  && licenseSha256.value.length === 64
-  && (source.value !== 'custom' || parsedUrls.value.length > 0),
+  !loadingSource.value && !loadingLicense.value && !submitting.value
+  && accepted.value && hasCurrentLicense.value,
 )
 
+function invalidateLicense(): void {
+  licenseRevision++
+  accepted.value = false
+  loadedKey.value = ''
+  licenseText.value = ''
+  licenseSource.value = ''
+  licenseSha256.value = ''
+  loadingLicense.value = false
+  errorMsg.value = ''
+}
+
+watch(licenseKey, invalidateLicense, { flush: 'sync' })
+
 async function loadLicense(): Promise<void> {
-  if (source.value === 'custom' && parsedUrls.value.length === 0) {
-    licenseText.value = ''
-    licenseSha256.value = ''
+  if (!props.open || loadingSource.value || submitting.value || props.store.state.loadError) return
+  invalidateLicense()
+  const revision = licenseRevision
+  const key = licenseKey.value
+  const currentSource = source.value
+  const urls = currentSource === 'custom' ? parsedUrls.value : []
+  if (currentSource === 'custom' && urls.length === 0) {
     errorMsg.value = '请先输入至少一个自定义镜像地址（多个用逗号分隔）'
     return
   }
   loadingLicense.value = true
-  errorMsg.value = ''
-  accepted.value = false
   try {
-    const res = await props.store.getComponentLicense(source.value, parsedUrls.value)
+    const res = await props.store.getComponentLicense(currentSource, urls)
+    if (revision !== licenseRevision) return
+    if (!res.text.trim() || !/^[a-f0-9]{64}$/i.test(res.sha256)) {
+      throw new Error('后台没有返回完整的许可协议')
+    }
+    loadedKey.value = key
     licenseText.value = res.text
     licenseSource.value = res.source
     licenseSha256.value = res.sha256
   } catch (e) {
-    licenseText.value = ''
-    licenseSha256.value = ''
-    errorMsg.value = e instanceof Error ? e.message : String(e)
+    if (revision === licenseRevision) errorMsg.value = e instanceof Error ? e.message : String(e)
   } finally {
-    loadingLicense.value = false
+    if (revision === licenseRevision) loadingLicense.value = false
   }
 }
 
 watch(
-  () => props.open,
-  async (val) => {
-    if (!val) return
-    errorMsg.value = ''
-    accepted.value = false
-    playStore.value = props.defaultPlayStore
-    try {
-      const saved = await props.store.getComponentSource()
-      source.value = saved.source
-      customUrlsText.value = saved.mirrorUrls.join(', ')
-    } catch {
-      source.value = 'auto'
+  () => [props.open, props.store.state.loaded] as const,
+  async ([val, loaded], _, onCleanup) => {
+    invalidateLicense()
+    if (!val) {
+      loadingSource.value = false
+      return
     }
+    loadingSource.value = !loaded
+    if (!loaded) return
+    if (props.store.state.loadError) {
+      errorMsg.value = props.store.state.loadError
+      return
+    }
+    let active = true
+    onCleanup(() => { active = false })
+    playStore.value = props.defaultPlayStore
+    loadingSource.value = true
+    const saved = await props.store.getComponentSource().catch(() => null)
+    if (!active) return
+    source.value = saved?.source ?? 'auto'
+    customUrlsText.value = saved?.mirrorUrls.join(', ') ?? ''
+    loadingSource.value = false
     await loadLicense()
   },
+  { immediate: true },
 )
 
 function onSourceChange(val: unknown): void {
-  if (typeof val === 'string') {
-    source.value = val as ComponentSource
-    if (source.value !== 'custom' || parsedUrls.value.length > 0) {
-      void loadLicense()
-    }
-  }
+  if (typeof val !== 'string' || val === source.value) return
+  source.value = val as ComponentSource
+  if (source.value !== 'custom' || parsedUrls.value.length > 0) void loadLicense()
 }
 
 async function submit(): Promise<void> {
@@ -107,7 +140,7 @@ async function submit(): Promise<void> {
   try {
     await props.store.fetchComponents({
       source: source.value,
-      mirrorUrls: parsedUrls.value,
+      mirrorUrls: source.value === 'custom' ? parsedUrls.value : [],
       licenseSha256: licenseSha256.value,
       playStore: playStore.value,
     })
@@ -137,12 +170,14 @@ async function submit(): Promise<void> {
         <div class="space-y-2 rounded-xl border border-(--ui-border) bg-(--ui-bg-muted) p-4">
           <div class="flex items-center justify-between gap-2">
             <span class="text-xs font-semibold text-(--ui-text-highlighted)">组件下载源</span>
-            <UButton size="xs" color="neutral" variant="ghost" icon="i-lucide-refresh-cw" label="重新获取协议" :loading="loadingLicense" @click="loadLicense" />
+            <UButton size="xs" color="neutral" variant="ghost" icon="i-lucide-refresh-cw" label="重新获取协议" :disabled="loadingSource || submitting" :loading="loadingLicense" @click="loadLicense" />
           </div>
-          <USelect :model-value="source" :items="sourceOptions" class="w-full" @update:model-value="onSourceChange" />
+          <USelect :model-value="source" :items="sourceOptions" :disabled="loadingSource || submitting" class="w-full" @update:model-value="onSourceChange" />
           <UInput
             v-if="source === 'custom'"
             v-model="customUrlsText"
+            :disabled="loadingSource || submitting"
+            aria-label="自定义镜像地址"
             placeholder="https://example.com/android/repository（多个地址用逗号分隔）"
             size="sm"
             class="w-full font-mono"
@@ -157,7 +192,7 @@ async function submit(): Promise<void> {
             <span v-if="licenseSource" class="font-mono text-[11px] text-(--ui-text-muted)">来源：{{ licenseSource }}</span>
           </div>
           <div class="max-h-48 overflow-y-auto rounded-xl border border-(--ui-border) bg-(--ui-bg-muted) p-3 font-mono text-[11px] leading-relaxed whitespace-pre-wrap text-(--ui-text-toned)">
-            <span v-if="loadingLicense">正在从所选下载源读取许可协议…</span>
+            <span v-if="loadingSource || loadingLicense">正在从所选下载源读取许可协议…</span>
             <span v-else-if="licenseText">{{ licenseText }}</span>
             <span v-else class="text-(--ui-text-muted)">尚未获取到许可协议文本</span>
           </div>
@@ -180,7 +215,7 @@ async function submit(): Promise<void> {
           </label>
 
           <label class="flex cursor-pointer items-start gap-2.5 border-t border-(--ui-border) pt-2.5 text-xs text-(--ui-text-highlighted)">
-            <input v-model="accepted" type="checkbox" class="mt-0.5 size-4 rounded border-(--ui-border) accent-(--ui-primary)" />
+            <input v-model="accepted" :disabled="!hasCurrentLicense || loadingLicense || submitting" type="checkbox" class="mt-0.5 size-4 rounded border-(--ui-border) accent-(--ui-primary)" />
             <span class="font-medium">我已阅读并同意上述 Android 软件开发套件许可协议</span>
           </label>
         </div>

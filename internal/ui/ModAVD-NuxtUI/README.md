@@ -35,4 +35,4 @@ pnpm build:manager
 node assemble-manager.ts '<干净构建副本的 internal\ui\web 目录>'
 ```
 
-在该构建副本的根目录运行 `pwsh -NoProfile -File build.ps1`，用隔离 AVD 根目录与 `--dev --no-window` 启动后可运行 `pnpm test:manager`。
+`pnpm build:manager` 后可直接运行 `pnpm test:manager`，测试会在临时目录装配原版页面并使用它的开发模拟数据。也可在构建副本运行 `pwsh -NoProfile -File build.ps1`，用隔离 AVD 根目录和 `--dev --no-window` 启动，并设 `MODAVD_MANAGER_URL` 指向本机服务再测试。

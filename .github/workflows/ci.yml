@@ -52,6 +52,8 @@ jobs:
           pnpm run build
           pnpm run build:standalone
           pnpm run test:browser
+          pnpm run build:manager
+          pnpm run test:manager
       - name: display coordinate tests
         run: node --test scripts/test_display_tap.mjs
       - name: disk UI tests
@@ -105,7 +107,7 @@ jobs:
       - name: clean build outputs before privacy scan
         shell: pwsh
         run: |
-          Remove-Item -Recurse -Force internal/ui/ModAVD-NuxtUI/node_modules, internal/ui/ModAVD-NuxtUI/dist-standalone, internal/ui/web/dev/nuxtui, out, ci-artifacts -ErrorAction SilentlyContinue
+          Remove-Item -Recurse -Force internal/ui/ModAVD-NuxtUI/node_modules, internal/ui/ModAVD-NuxtUI/dist-standalone, internal/ui/ModAVD-NuxtUI/dist-manager, internal/ui/web/dev/nuxtui, out, ci-artifacts -ErrorAction SilentlyContinue
       - name: privacy scan
         run: python -B -I -X utf8 scripts/privacy.py . --allowlist scripts/privacy-allowlist.json
       - name: author check

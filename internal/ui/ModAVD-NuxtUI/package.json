@@ -9,8 +9,8 @@
     "build": "vite build",
     "build:standalone": "vite build --mode standalone",
     "build:manager": "vite build --mode manager",
-    "test:manager": "node --test test/manager.test.ts",
-    "test:browser": "node --test --test-concurrency=1 --test-timeout=90000 test/smoke.test.ts test/diag-collect.test.ts test/shutdown-thumbnail.test.ts test/update-confirmation.test.ts",
+    "test:manager": "node --test --test-timeout=90000 test/manager.test.ts",
+    "test:browser": "node --test --test-concurrency=1 --test-timeout=90000 test/smoke.test.ts test/diag-collect.test.ts test/component-license.test.ts test/shutdown-thumbnail.test.ts test/update-confirmation.test.ts",
     "test": "pnpm run typecheck && pnpm run build && pnpm run test:browser"
   },
   "dependencies": {

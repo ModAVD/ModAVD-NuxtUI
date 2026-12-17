@@ -4,7 +4,6 @@ import { onMounted, onUnmounted, shallowRef } from 'vue'
 interface ActionDef {
   id: string
   icon: string
-  buttonClass: string
 }
 
 interface ActionTarget extends ActionDef {
@@ -13,6 +12,7 @@ interface ActionTarget extends ActionDef {
 }
 
 interface ActionControl extends ActionTarget {
+  buttonClass: string
   label: string | undefined
   hidden: boolean
   disabled: boolean
@@ -26,20 +26,21 @@ const controls = shallowRef<ActionControl[]>([])
 const targets: ActionTarget[] = []
 const observer = new MutationObserver(refresh)
 const actions: ActionDef[] = [
-  { id: 'createBtn', icon: 'i-lucide-plus', buttonClass: 'btn btn-primary' },
-  { id: 'emptyCreate', icon: 'i-lucide-plus', buttonClass: 'btn btn-primary' },
-  { id: 'deleteManyBtn', icon: 'i-lucide-trash-2', buttonClass: 'btn btn-secondary' },
-  { id: 'updChip', icon: 'i-lucide-sliders-horizontal', buttonClass: 'tchip' },
-  { id: 'actBtn', icon: 'i-lucide-activity', buttonClass: 'tchip' },
+  { id: 'createBtn', icon: 'i-lucide-plus' },
+  { id: 'emptyCreate', icon: 'i-lucide-plus' },
+  { id: 'deleteManyBtn', icon: 'i-lucide-trash-2' },
+  { id: 'updChip', icon: 'i-lucide-sliders-horizontal' },
+  { id: 'feedbackChip', icon: 'i-lucide-life-buoy' },
 ]
 
 function refresh(): void {
   controls.value = targets.map(({ source, ...target }) => ({
     ...target,
     source,
+    buttonClass: [...source.classList].filter((name) => name !== 'nuxt-manager-source').join(' '),
     label: source.querySelector('[data-t]')?.textContent?.trim(),
     hidden: source.hidden,
-    disabled: source.getAttribute('aria-disabled') === 'true',
+    disabled: source.matches(':disabled, [aria-disabled="true"]'),
     title: source.title || undefined,
     ariaLabel: source.getAttribute('aria-label') || undefined,
     hasPopup: (source.getAttribute('aria-haspopup') as ActionControl['hasPopup']) || undefined,
