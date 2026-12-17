@@ -415,3 +415,87 @@ test('desktop layout starts in cards and keeps the chrome aligned while long dia
   await nav.getByRole('button', { name: '实例工作台' }).click()
   assert.equal(await scroll.evaluate(el => el.scrollTop), 0)
 })
+
+test('interleaved start-job events cannot replace the card’s reported boot progress or copy', async (t) => {
+  const { browser, baseUrl } = await startBrowserPreview(t)
+  const page = await browser.newPage()
+  await page.addInitScript(() => {
+    class LocalStream extends EventTarget {
+      constructor() {
+        super()
+        window.addEventListener('test-boot-event', (event) => {
+          const { name, payload } = (event as CustomEvent).detail
+          this.dispatchEvent(new MessageEvent(name, { data: JSON.stringify(payload) }))
+        })
+      }
+    }
+    Object.defineProperty(window, 'EventSource', { value: LocalStream })
+  })
+  const starting = { index: 1, title: '开机事件交错回归', status: 'starting', busy: 'starting', boot_progress: 685, setup_step: 'tune' }
+  let startResponse: (() => void) | undefined
+  await page.route('**/api/**', async (route) => {
+    const path = new URL(route.request().url()).pathname
+    if (path === '/api/instances/1/start') {
+      await new Promise<void>(resolve => { startResponse = resolve })
+      startResponse = undefined
+      return route.fulfill({ status: 409, json: { error: { message: '测试开机被拒绝' } } })
+    }
+    return route.fulfill({ json: path === '/api/instances' ? { instances: [starting] } : {} })
+  })
+  await page.goto(baseUrl)
+  const card = page.locator('article').filter({ has: page.getByRole('heading', { name: starting.title }) })
+  const bar = card.getByRole('progressbar')
+  const screen = card.locator('.group\\/screen')
+  const label = screen.getByText('正在执行开机后性能调优…', { exact: true })
+  await label.waitFor()
+  const barNode = await bar.elementHandle()
+  const emit = (name: string, payload: unknown) => page.evaluate(detail =>
+    window.dispatchEvent(new CustomEvent('test-boot-event', { detail })), { name, payload })
+  const job = { id: 'boot-job', index: 1, kind: 'start', state: 'running', progress: { done: 670, total: 1000, message: '任务流：安卓已经启动' } }
+
+  for (let i = 0; i < 3; ++i) {
+    await emit('job', job)
+    assert.equal(await bar.getAttribute('aria-valuenow'), '68.5')
+    assert.equal(await label.count(), 1)
+    assert.equal(await screen.getByText(job.progress.message).count(), 0)
+    await emit('instances', { instances: [{ ...starting, boot_progress: 0, setup_step: '' }] })
+    assert.equal(await bar.getAttribute('aria-valuenow'), '68.5', 'a sparse snapshot does not clear a known boot stage')
+    assert.equal(await label.count(), 1)
+    assert.equal(await barNode!.evaluate(el => el.isConnected), true, 'the progressbar never remounts')
+  }
+  await emit('instances', { instances: [{ ...starting, boot_progress: 880, setup_step: 'ime' }] })
+  assert.equal(await bar.getAttribute('aria-valuenow'), '88')
+  await screen.getByText('正在同步宿主输入法…', { exact: true }).waitFor()
+  await emit('instances', { instances: [{ ...starting, status: 'online', busy: '', boot_progress: 0, setup_step: '' }] })
+  assert.equal(await bar.count(), 0)
+  await emit('job', job)
+  assert.equal(await bar.count(), 0, 'a delayed running job cannot resurrect startup on an online instance')
+  await emit('instances', { instances: [{ ...starting, status: 'offline', busy: '', boot_progress: 0, setup_step: '' }] })
+  await emit('instances', { instances: [{ ...starting, boot_progress: 20, setup_step: '' }] })
+  assert.equal(await bar.getAttribute('aria-valuenow'), '2', 'a new boot starts with fresh progress')
+
+  const offline = { ...starting, status: 'offline', busy: '', boot_progress: 0, setup_step: '' }
+  const startButton = card.getByRole('button', { name: '开机', exact: true })
+  async function beginStart() {
+    await emit('instances', { instances: [offline] })
+    const request = page.waitForRequest(req => req.method() === 'POST' && req.url().endsWith('/start'))
+    await startButton.click()
+    await request
+    await screen.getByText('正在拉起模拟器…', { exact: true }).waitFor()
+  }
+
+  await beginStart()
+  await emit('instances', { instances: [offline] })
+  assert.equal(await bar.count(), 1, 'an older offline snapshot cannot flicker the card while the POST is pending')
+  startResponse!()
+  await startButton.waitFor()
+
+  await beginStart()
+  await emit('instances', { instances: [{ ...starting, boot_progress: 0, setup_step: '' }] })
+  await screen.getByText('正在启动模拟器…', { exact: true }).waitFor()
+  const rejection = page.waitForResponse(res => res.url().endsWith('/start') && res.status() === 409)
+  startResponse!()
+  await rejection
+  await page.getByRole('status').filter({ hasText: '测试开机被拒绝' }).waitFor()
+  assert.equal(await bar.count(), 1, 'a rejection of our request cannot revert a backend-confirmed start')
+})

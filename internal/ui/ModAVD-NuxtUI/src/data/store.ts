@@ -568,6 +568,8 @@ interface RawLogEvent {
   message?: string
 }
 
+const START_REQUEST_STEP = '正在拉起模拟器…'
+
 const SETUP_STEP_LABELS: Record<string, string> = {
   boot: '正在准备开机后调优…',
   vulkan_fix: '正在配置图形与 Vulkan 环境…',
@@ -925,6 +927,7 @@ export function createModAVDStore(): ModAVDStore {
 
   const proxyMarks = new Map<number, RawProxyMark>()
   const stopRequests = reactive(new Set<number>())
+  const startRequests = new Set<number>()
 
   // #361: Per-instance screenshot scheduler (SHM 1s focused / 2.5s unfocused; ADB 5s focused / paused unfocused; paused on modal/hidden)
   interface ShotTracker {
@@ -1066,12 +1069,24 @@ export function createModAVDStore(): ModAVDStore {
       const stopping = raw.busy === 'stopping'
       const keepShot = raw.status === 'online' && raw.busy !== 'starting' && !stopping
       if (keepShot) retainedShots.add(raw.index)
-      return mapInstance(
+      const next = mapInstance(
         raw,
         keepShot ? (prev?.shotUrl || '') : '',
         keepShot ? (prev?.shotSource || '') : '',
         proxyMarks.get(raw.index) || null,
       )
+      // The instance snapshot owns the card. While the start POST is pending,
+      // an older offline snapshot must not undo this page's optimistic state.
+      if (prev?.status === 'starting' && !prev.stopping && !next.stopping) {
+        const optimistic = startRequests.has(raw.index) && !raw.busy && next.status === 'offline'
+        if (optimistic) next.status = 'starting'
+        if (next.status === 'starting') {
+          // A snapshot can temporarily omit the published startup fields.
+          if (next.bootProgress === 0) next.bootProgress = prev.bootProgress
+          if (!raw.setup_step && (optimistic || prev.bootStep !== START_REQUEST_STEP)) next.bootStep = prev.bootStep
+        }
+      }
+      return next
     })
     for (const index of shotTrackers.keys()) {
       if (!retainedShots.has(index)) dropInstanceShot(index)
@@ -1367,12 +1382,9 @@ export function createModAVDStore(): ModAVDStore {
           const idx = state.jobs.findIndex((x) => x.id === j.id)
           if (idx >= 0) state.jobs[idx] = j
           else state.jobs.unshift(j)
-          const inst = state.instances.find((x) => x.index === j.instanceIndex)
-          if (inst && j.kind === 'start' && j.state === 'running') {
-            inst.status = 'starting'
-            if (j.progress > 0) inst.bootProgress = j.progress
-            if (j.message) inst.bootStep = j.message
-          }
+          // Job progress belongs to the activity log. The server also refreshes
+          // the instance snapshot on job steps; never let the two streams rewrite
+          // the same card with different labels and rounding.
           if (j.kind === 'components' && j.state === 'done') {
             void refreshCheck(true)
           }
@@ -1506,12 +1518,21 @@ export function createModAVDStore(): ModAVDStore {
         } else if (inst.status === 'offline') {
           inst.status = 'starting'
           inst.bootProgress = 0
-          inst.bootStep = '正在拉起模拟器…'
-          await apiJson('POST', `/api/instances/${inst.index}/start`, {})
-          flashNotice(`${inst.title} 正在开机`)
+          inst.bootStep = START_REQUEST_STEP
+          startRequests.add(inst.index)
+          try {
+            const job = await apiJson<RawJob>('POST', `/api/instances/${inst.index}/start`, {})
+            if (job?.id && !state.jobs.some((item) => item.id === job.id)) upsertRawJob(job)
+            flashNotice(`${inst.title} 正在开机`)
+          } finally {
+            startRequests.delete(inst.index)
+          }
         }
       } catch (e) {
-        if (previous.status === 'offline' && inst.bootStep === '正在拉起模拟器…') Object.assign(inst, previous)
+        const current = state.instances.find((item) => item.index === inst.index)
+        if (previous.status === 'offline' && current?.bootStep === START_REQUEST_STEP && current.bootProgress === 0) {
+          Object.assign(current, previous)
+        }
         flashNotice(`操作失败：${errorMessage(e)}`)
       }
       return
