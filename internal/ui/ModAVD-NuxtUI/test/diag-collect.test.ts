@@ -85,3 +85,57 @@ test('诊断弹窗向管理器提交明确的实例选择，完整报告需单�
     }
   })
 })
+
+test('the list and cards respect backend readiness and distinguish stale diagnostic results', async (t) => {
+  const { browser, baseUrl } = await startBrowserPreview(t)
+  const page = await browser.newPage()
+  const unknownDisk = { id: 'disk', title: '磁盘容量', ok: null, blocking: true }
+  const screen = page.getByRole('button', { name: '开机 环境测试实例', exact: true })
+  const refresh = page.getByRole('button', { name: '重新检查', exact: true })
+  const navigate = page.getByRole('navigation', { name: '工作区导航' })
+  let checkScenario: 'ready' | 'blocked' | 'error' = 'ready'
+  let starts = 0
+  await page.route('**/api/**', async (route) => {
+    const path = new URL(route.request().url()).pathname
+    if (path === '/api/instances') return route.fulfill({ json: { instances: [
+      { index: 1, title: '环境测试实例', status: 'offline' },
+    ] } })
+    if (path === '/api/check') {
+      if (checkScenario === 'error') return route.fulfill({ status: 503, json: { error: { message: '测试：检查不可用' } } })
+      return route.fulfill({ json: { ready: checkScenario === 'ready', items: [unknownDisk] } })
+    }
+    if (path === '/api/instances/1/start') {
+      starts++
+      return route.fulfill({ status: 409, json: { error: { message: '测试：不实际启动' } } })
+    }
+    return route.fulfill({ json: {} })
+  })
+  await page.goto(`${baseUrl}?view=diagnostics`)
+  await page.getByText('发现 1 项环境检查未通过或待确认', { exact: true }).waitFor()
+  await navigate.getByRole('button', { name: '实例工作台' }).click()
+  await page.getByRole('button', { name: '卡片', exact: true }).click()
+  const attempted = page.waitForResponse((res) => new URL(res.url()).pathname === '/api/instances/1/start')
+  await screen.click()
+  await attempted
+  await page.getByRole('status').filter({ hasText: '测试：不实际启动' }).waitFor()
+
+  checkScenario = 'blocked'
+  await navigate.getByRole('button', { name: /问题反馈/ }).click()
+  const refreshed = page.waitForResponse((res) => new URL(res.url()).searchParams.has('refresh'))
+  await refresh.click()
+  await refreshed
+  await navigate.getByRole('button', { name: '实例工作台' }).click()
+  await page.getByRole('alert').getByText(/暂无法正常开机/).waitFor()
+  await screen.click()
+  await refresh.waitFor()
+  await navigate.getByRole('button', { name: '实例工作台' }).click()
+  await page.getByRole('button', { name: '列表', exact: true }).click()
+  await page.getByRole('button', { name: '开机', exact: true }).click()
+  await refresh.waitFor()
+  assert.equal(starts, 1)
+
+  checkScenario = 'error'
+  await refresh.click()
+  await page.getByText('结果已过期', { exact: true }).waitFor()
+  await page.getByText(/下方为上一次结果/).waitFor()
+})

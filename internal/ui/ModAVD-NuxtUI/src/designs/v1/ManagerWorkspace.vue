@@ -53,6 +53,15 @@ const checkSummary = computed<{ title: string; sub: string; badge: string; color
       icon: 'i-lucide-loader-2',
     }
   }
+  if (state.checkError) {
+    return {
+      title: '未能刷新电脑检查',
+      sub: state.diagnostics.length ? `下方为上一次结果。原因：${state.checkError}` : state.checkError,
+      badge: state.diagnostics.length ? '结果已过期' : '检查失败',
+      color: 'warning',
+      icon: 'i-lucide-alert-circle',
+    }
+  }
   if (stats.value.totalChecks === 0) {
     return {
       title: '暂未获取到电脑检查结果',
@@ -62,7 +71,7 @@ const checkSummary = computed<{ title: string; sub: string; badge: string; color
       icon: 'i-lucide-alert-circle',
     }
   }
-  if (stats.value.allChecksPass) {
+  if (stats.value.allChecksPass && !stats.value.bootBlocked) {
     return {
       title: `这台电脑可以开机，${stats.value.totalChecks} 项检查全部通过`,
       sub: '全部通过时默认收起，点击可查看每项检查明细',
@@ -73,7 +82,7 @@ const checkSummary = computed<{ title: string; sub: string; badge: string; color
   }
   const issues = stats.value.totalChecks - stats.value.passedChecks
   return {
-    title: `发现 ${issues} 项环境检查未通过或待确认`,
+    title: issues ? `发现 ${issues} 项环境检查未通过或待确认` : '管理器报告暂不能开机',
     sub: '请按下方提示排查，修复后点击「重新检查」',
     badge: `${stats.value.passedChecks} / ${stats.value.totalChecks} 通过`,
     color: 'warning',
@@ -129,13 +138,15 @@ function onCardScreenActivate(inst: Instance): void {
     emit('open-viewer', inst)
     return
   }
-  if (inst.status === 'offline') {
-    if (stats.value.blockingFailedCount > 0) {
-      emit('update:activeView', 'diagnostics')
-      return
-    }
-    void togglePower(inst)
+  if (inst.status === 'offline') onPowerAction(inst)
+}
+
+function onPowerAction(inst: Instance): void {
+  if (inst.status === 'offline' && stats.value.bootBlocked) {
+    emit('update:activeView', 'diagnostics')
+    return
   }
+  void togglePower(inst)
 }
 
 function menuItems(inst: Instance): DropdownMenuItem[][] {
@@ -214,14 +225,15 @@ function menuItems(inst: Instance): DropdownMenuItem[][] {
     <main class="mx-auto max-w-7xl space-y-4 px-4 pt-4 sm:px-6">
       <!-- #381: Blocking environment check banner on main page -->
       <div
-        v-if="state.checkLoaded && stats.blockingFailedCount > 0 && activeView === 'instances'"
+        v-if="state.checkLoaded && stats.bootBlocked && activeView === 'instances'"
         role="alert"
         class="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-500/35 bg-amber-500/10 px-4 py-3 text-xs text-amber-900 dark:text-amber-200"
       >
         <div class="flex items-center gap-2.5">
           <UIcon name="i-lucide-shield-alert" class="size-4 shrink-0 text-amber-600 dark:text-amber-400" />
           <span>
-            电脑检查有 <strong>{{ stats.blockingFailedCount }}</strong> 项必需条件未通过，暂无法正常开机。
+            <template v-if="stats.blockingFailedCount > 0">电脑检查有 <strong>{{ stats.blockingFailedCount }}</strong> 项必需条件未通过，暂无法正常开机。</template>
+            <template v-else>管理器报告暂不能开机，请查看电脑检查。</template>
           </span>
         </div>
         <div class="flex items-center gap-2">
@@ -474,7 +486,7 @@ function menuItems(inst: Instance): DropdownMenuItem[][] {
                   :icon="inst.status === 'online' ? 'i-lucide-square' : 'i-lucide-play'"
                   :label="inst.stopping ? '关机中' : (inst.status === 'online' ? '关机' : '开机')"
                   :disabled="inst.stopping || (inst.status !== 'online' && inst.status !== 'offline')"
-                  @click="togglePower(inst)"
+                  @click="onPowerAction(inst)"
                 />
                 <UButton
                   size="xs"

@@ -265,6 +265,8 @@ export interface ModAVDState {
   loadError: string
   sseConnected: boolean
   checkLoaded: boolean
+  checkReady: boolean | null
+  checkError: string
   componentsLoaded: boolean
   notice: string
   root: string
@@ -303,6 +305,7 @@ export interface ModAVDStats {
   passedChecks: number
   totalChecks: number
   blockingFailedCount: number
+  bootBlocked: boolean
   allChecksPass: boolean
   missingRequired: number
   missingOptional: number
@@ -454,6 +457,7 @@ interface RawCheckItem {
 }
 
 interface RawCheckPayload {
+  ready?: boolean
   items?: RawCheckItem[]
 }
 
@@ -867,6 +871,8 @@ export function createModAVDStore(): ModAVDStore {
     loadError: '',
     sseConnected: false,
     checkLoaded: false,
+    checkReady: null,
+    checkError: '',
     componentsLoaded: false,
     notice: '',
     root: '',
@@ -1078,6 +1084,8 @@ export function createModAVDStore(): ModAVDStore {
 
   function applyCheck(chk: RawCheckPayload | null | undefined): void {
     state.checkLoaded = true
+    state.checkReady = typeof chk?.ready === 'boolean' ? chk.ready : null
+    state.checkError = ''
     if (Array.isArray(chk?.items)) {
       state.diagnostics = chk.items.map((it) => ({
         id: it.id,
@@ -1245,8 +1253,15 @@ export function createModAVDStore(): ModAVDStore {
       const comps = await apiJson<RawComponentsPayload>('GET', '/api/components').catch(() => null)
       if (comps) applyComponents(comps)
     } catch (e) {
-      flashNotice(`电脑检查失败：${errorMessage(e)}`)
+      recordCheckFailure(e)
+      flashNotice(`电脑检查失败：${state.checkError}`)
     }
+  }
+
+  function recordCheckFailure(error: unknown): void {
+    state.checkLoaded = true
+    state.checkReady = null
+    state.checkError = errorMessage(error) || '无法读取检查结果'
   }
 
   async function initLiveBackend(): Promise<void> {
@@ -1275,7 +1290,7 @@ export function createModAVDStore(): ModAVDStore {
       const buildId = info.root?.build_id || info.root?.emulator_version
       if (buildId && !state.buildId) state.buildId = String(buildId)
     }).catch(() => {})
-    apiJson<RawCheckPayload>('GET', '/api/check').then(applyCheck).catch(() => { state.checkLoaded = true })
+    apiJson<RawCheckPayload>('GET', '/api/check').then(applyCheck).catch(recordCheckFailure)
     apiJson<RawComponentsPayload>('GET', '/api/components').then(applyComponents).catch(() => { state.componentsLoaded = true })
     apiJson<RawJob[] | { jobs?: RawJob[] }>('GET', '/api/jobs').then((res) => {
       const list = Array.isArray(res) ? res : (res?.jobs || [])
@@ -1386,7 +1401,9 @@ export function createModAVDStore(): ModAVDStore {
     const proxyErrorCount = state.instances.filter((i) => i.proxy.health === 'err').length
     const passedChecks = state.diagnostics.filter((d) => d.ok).length
     const totalChecks = state.diagnostics.length
-    const blockingFailedCount = state.diagnostics.filter((d) => d.blocking && !d.ok).length
+    const blockingFailedCount = state.checkError || state.checkReady === true ? 0 :
+      state.diagnostics.filter((d) => d.blocking && !d.ok && (!d.unknown || state.checkReady === false)).length
+    const bootBlocked = !state.checkError && (state.checkReady === false || blockingFailedCount > 0)
     const allChecksPass = totalChecks > 0 && passedChecks === totalChecks
     const missingRequired = state.components.filter((c) => !c.optional && !c.installed).length
     const missingOptional = state.components.filter((c) => !c.installed).length
@@ -1396,7 +1413,7 @@ export function createModAVDStore(): ModAVDStore {
     const nextAdbPort = 20001 + nextFreeIndex * 10
     return {
       total, online, starting, activeMemGb, runningJobs, failedJobs,
-      lowDiskCount, proxyErrorCount, passedChecks, totalChecks, blockingFailedCount,
+      lowDiskCount, proxyErrorCount, passedChecks, totalChecks, blockingFailedCount, bootBlocked,
       allChecksPass, missingRequired, missingOptional, nextFreeIndex, nextAdbPort,
     }
   })
