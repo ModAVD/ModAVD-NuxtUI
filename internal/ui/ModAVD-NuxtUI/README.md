@@ -1,6 +1,6 @@
 # ModAVD-NuxtUI
 
-面向 [ModAVD/ModAVD#388](https://github.com/ModAVD/ModAVD/issues/388) 的桌面管理器前端与独立构建工程，基于 **Vue 3 + TypeScript + Nuxt UI v4**。工作台默认使用液态玻璃，可在设置中切换磨砂；两种材质共用同一套界面和功能，支持浅色 / 深色及不透明弹窗。Chromium 内的共用导航用单层 SVG 位移图在边缘折射实时背景，位移图只在导航尺寸变化时生成。实例卡片不做实时滤镜；不支持的浏览器使用无折射的可读材质，系统降低透明度偏好会关闭折射和模糊。
+面向 [ModAVD/ModAVD#388](https://github.com/ModAVD/ModAVD/issues/388) 的桌面管理器前端与独立构建工程，基于 **Vue 3 + TypeScript + Nuxt UI v4**。工作台默认使用液态玻璃，可在设置中切换磨砂；两种材质共用同一套界面和功能，支持浅色 / 深色及不透明弹窗。Chromium 内的共用导航使用 [amazing-glass](https://github.com/tomacco/amazing-glass) 的单层 SVG 材质折射实时背景，不启用 WebGL 或逐帧重建。实例卡片不做实时滤镜；不支持的浏览器使用无折射的可读材质，系统降低透明度偏好会关闭折射和模糊。
 
 在 `internal/ui/ModAVD-NuxtUI` 用 PowerShell 7 运行以下命令（构建使用 Node.js 和 `package.json` 指定的 pnpm）：
 

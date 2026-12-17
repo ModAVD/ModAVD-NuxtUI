@@ -52,6 +52,7 @@ test('renders the unified manager in clear glass and frosted materials offline, 
       assert.equal(await page.evaluate(() => document.documentElement.dataset.material), material)
       assert.equal(await page.evaluate(() => document.documentElement.classList.contains('dark')), theme === 'dark')
       assert.equal(await page.locator('.workspace-card').first().evaluate((el) => getComputedStyle(el).backdropFilter), 'none')
+      if (material === 'glass') await page.locator('filter[id^="ag-"] feImage[href]').waitFor({ state: 'attached' })
       const blurredSurfaces = await page.locator('body *').evaluateAll((nodes) =>
         nodes.filter((el) => getComputedStyle(el).backdropFilter !== 'none').length)
       assert.equal(blurredSurfaces, 1, 'only the shared navigation may filter the backdrop')
@@ -256,16 +257,17 @@ test('default liquid glass refracts real backdrop pixels; frosted and reduced-tr
   await page.goto(`${baseUrl}?mock=1&theme=light`)
   const lens = page.locator('.workspace-nav-lens[data-refractive="true"]')
   await lens.waitFor()
+  await page.locator('filter[id^="ag-"] feImage[href]').waitFor({ state: 'attached' })
   assert.equal(await page.evaluate(() => document.documentElement.dataset.material), 'glass')
   await page.evaluate(() => {
-    document.body.style.backgroundImage = 'repeating-linear-gradient(0deg, #dc180c 0 4px, #0c25dc 4px 8px)'
+    document.body.style.backgroundImage = 'repeating-linear-gradient(0deg, #dc180c 0 9px, #0c25dc 9px 18px)'
   })
   const box = await lens.boundingBox()
   assert.ok(box)
   const clip = { x: Math.ceil(box.x), y: Math.ceil(box.y), width: Math.floor(box.width), height: Math.floor(box.height) }
   const refracted = await page.screenshot({ clip })
-  const filter = page.locator('#modavd-workspace-lens feDisplacementMap')
-  await filter.evaluate((element) => element.setAttribute('scale', '0'))
+  const filters = page.locator('filter[id^="ag-"] feDisplacementMap')
+  await filters.evaluateAll((elements) => elements.forEach((element) => element.setAttribute('scale', '0')))
   const flat = await page.screenshot({ clip })
 
   // An accepted CSS filter string is not evidence of an optical effect. Compare
@@ -286,7 +288,7 @@ test('default liquid glass refracts real backdrop pixels; frosted and reduced-tr
     const b = await decode(after)
     let changed = 0
     for (let i = 0; i < a.length; i += 4) {
-      if (Math.abs(a[i] - b[i]) + Math.abs(a[i + 1] - b[i + 1]) + Math.abs(a[i + 2] - b[i + 2]) > 80) changed++
+      if (Math.abs(a[i] - b[i]) + Math.abs(a[i + 1] - b[i + 1]) + Math.abs(a[i + 2] - b[i + 2]) > 18) changed++
     }
     return changed
   }, [flat.toString('base64'), refracted.toString('base64')])
@@ -295,10 +297,10 @@ test('default liquid glass refracts real backdrop pixels; frosted and reduced-tr
 
   const cdp = await page.context().newCDPSession(page)
   await cdp.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-transparency', value: 'reduce' }] })
-  assert.equal(await lens.evaluate((el) => getComputedStyle(el).backdropFilter), 'none')
+  assert.equal(await lens.locator('.ag-refract').evaluate((el) => getComputedStyle(el).backdropFilter), 'none')
   await cdp.send('Emulation.setEmulatedMedia', { features: [] })
   await cdp.detach()
   await page.goto(`${baseUrl}?mock=1&material=frosted`)
   assert.equal(await page.locator('.workspace-nav-lens').evaluate((el) => getComputedStyle(el).backdropFilter), 'blur(6px)')
-  assert.equal(await page.locator('#modavd-workspace-lens').count(), 0)
+  assert.equal(await page.locator('filter[id^="ag-"]').count(), 0)
 })

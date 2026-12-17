@@ -92,7 +92,7 @@ const pages = [
 
     <div class="mx-auto max-w-7xl px-4 py-2 sm:px-6">
       <div class="workspace-nav-shell pointer-events-auto">
-        <LiquidLens :enabled="material === 'glass'" />
+        <LiquidLens :enabled="material === 'glass'" :is-dark="isDark" />
         <nav aria-label="工作区导航" class="workspace-nav-content">
           <button
             v-for="page in pages"
