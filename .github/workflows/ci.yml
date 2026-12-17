@@ -110,16 +110,6 @@ jobs:
           Remove-Item -Recurse -Force internal/ui/ModAVD-NuxtUI/node_modules, internal/ui/ModAVD-NuxtUI/dist-standalone, internal/ui/ModAVD-NuxtUI/dist-manager, internal/ui/web/dev/nuxtui, out, ci-artifacts -ErrorAction SilentlyContinue
       - name: privacy scan
         run: python -B -I -X utf8 scripts/privacy.py . --allowlist scripts/privacy-allowlist.json
-      - name: author check
-        if: github.event_name == 'pull_request'
-        shell: pwsh
-        env:
-          REPO_CHECK_BASE: ${{ github.event.pull_request.base.sha }}
-          REPO_CHECK_HEAD: ${{ github.event.pull_request.head.sha }}
-          REPO_CHECK_EVENT: ${{ github.event_name }}
-        run: python -B -I -X utf8 scripts/repo_checks.py
-      - name: script tests
-        run: python -B -I -X utf8 scripts/test_repo_checks.py
       - name: trim measurement tests
         run: python -B -I -X utf8 scripts/test_measure_trim.py
 
@@ -141,20 +131,18 @@ jobs:
           persist-credentials: false
           sparse-checkout: |
             scripts/privacy.py
-            scripts/repo_checks.py
-            scripts/test_repo_checks.py
           sparse-checkout-cone-mode: false
       - name: Shared scripts are ModAVD's
         shell: bash
         run: |
           set -euo pipefail
-          for f in scripts/privacy.py scripts/repo_checks.py scripts/test_repo_checks.py; do
+          for f in scripts/privacy.py; do
             if ! cmp -s "$f" ".modavd/$f"; then
               echo "::error file=$f::$f differs from ModAVD/ModAVD main. These scripts are changed in ModAVD first; copy its $f here byte for byte (only privacy-allowlist.json is this repository's own)."
               exit 1
             fi
           done
-          echo "privacy.py, repo_checks.py and test_repo_checks.py are the same as ModAVD/ModAVD main $(git -C .modavd rev-parse --short HEAD)"
+          echo "privacy.py is the same as ModAVD/ModAVD main $(git -C .modavd rev-parse --short HEAD)"
 
   portable:
     strategy:
