@@ -51,6 +51,7 @@ test('实例设置深链接等待真实实例，取消和保存失败不污染�
   await dialog.getByRole('button', { name: '关闭', exact: true }).last().click()
   await dialog.waitFor({ state: 'hidden' })
   assert.equal(await page.getByText('取消的草稿', { exact: true }).count(), 0)
+  await page.getByRole('button', { name: '列表', exact: true }).click()
   const settings = page.getByRole('button', { name: '实例设置', exact: true })
   const save = page.getByRole('dialog').getByRole('button', { name: '保存设置', exact: true })
   await settings.click()

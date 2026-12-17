@@ -857,9 +857,9 @@ export function createModAVDStore(): ModAVDStore {
   const savedViewMode = (() => {
     try {
       const v = localStorage.getItem('modavd.viewMode')
-      return v === 'card' ? 'card' : 'list'
+      return v === 'list' ? 'list' : 'card'
     } catch {
-      return 'list'
+      return 'card'
     }
   })() as ViewMode
 

@@ -259,6 +259,7 @@ test('reconnecting after a missed shutdown result refreshes jobs and unblocks th
     return route.fulfill({ json: {} })
   })
   await page.goto(baseUrl)
+  await page.getByRole('button', { name: '列表', exact: true }).click()
   const list = page.getByRole('region', { name: '实例列表' })
   const stop = page.waitForResponse((res) => new URL(res.url()).pathname.endsWith('/stop'))
   await list.getByRole('button', { name: '关机', exact: true }).click()

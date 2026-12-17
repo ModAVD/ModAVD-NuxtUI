@@ -10,9 +10,6 @@ test('renders the unified manager in clear glass and frosted materials offline, 
   page.setDefaultTimeout(10000)
   page.setDefaultNavigationTimeout(25000)
   await page.context().grantPermissions(['clipboard-read', 'clipboard-write'])
-  await page.addInitScript(() => {
-    if (!localStorage.getItem('modavd.viewMode')) localStorage.setItem('modavd.viewMode', 'card')
-  })
 
   const externalRequests: string[] = []
   const scriptErrors: string[] = []
@@ -295,9 +292,12 @@ test('default liquid glass refracts real backdrop pixels; frosted and reduced-tr
   assert.equal(await page.locator('filter[id^="ag-"]').count(), 0)
 })
 
-test('a fresh desktop opens the instance console and fetches only its selected preview', async (t) => {
+test('list mode fetches only its selected preview and preserves an explicit card preference', async (t) => {
   const { browser, baseUrl } = await startBrowserPreview(t)
   const page = await browser.newPage({ viewport: { width: 1200, height: 800 } })
+  await page.addInitScript(() => {
+    if (!localStorage.getItem('modavd.viewMode')) localStorage.setItem('modavd.viewMode', 'list')
+  })
   await page.clock.install()
   const requests: number[] = []
   await page.route('**/api/**', async (route) => {
@@ -342,4 +342,76 @@ test('a fresh desktop opens the instance console and fetches only its selected p
   assert.equal(await overview.count(), 0)
   await page.reload()
   assert.equal(await page.getByRole('button', { name: '卡片', exact: true }).getAttribute('aria-pressed'), 'true')
+})
+
+test('desktop layout starts in cards and keeps the chrome aligned while long diagnostics scroll independently', async (t) => {
+  const { browser, baseUrl } = await startBrowserPreview(t)
+  const page = await browser.newPage({ viewport: { width: 1826, height: 995 } })
+  await page.goto(`${baseUrl}?mock=1&frameless=1&theme=dark`)
+  const card = page.getByRole('button', { name: '卡片', exact: true })
+  const list = page.getByRole('button', { name: '列表', exact: true })
+  await page.locator('.workspace-card').first().waitFor()
+  assert.equal(await card.getAttribute('aria-pressed'), 'true')
+  await list.click()
+  await page.reload()
+  assert.equal(await list.getAttribute('aria-pressed'), 'true', 'an explicit list preference survives reload')
+  await card.click()
+
+  for (const width of [1826, 960, 680]) {
+    await page.setViewportSize({ width, height: 600 })
+    const groups = await page.locator('.workspace-segmented').evaluateAll(nodes => nodes.map(group => {
+      const g = group.getBoundingClientRect()
+      return [...group.querySelectorAll('button')].map(button => {
+        const b = button.getBoundingClientRect()
+        return { top: b.top - g.top, bottom: g.bottom - b.bottom, center: (b.top + b.bottom) / 2, width: b.width }
+      })
+    }))
+    assert.equal(groups.length, 2)
+    for (const group of groups) {
+      for (const button of group) {
+        assert.ok(button.top <= 1.1 && button.bottom <= 1.1, 'button fills capsule to its border')
+        assert.ok(Math.abs(button.width - group[0].width) <= 1, 'equal segment widths')
+        assert.equal(button.center, groups[0][0].center, 'toolbar segments share a centerline')
+      }
+    }
+    const metrics = await page.locator('.workspace-metric').evaluateAll(nodes => nodes.map(node => {
+      const [label, value] = [...node.children].map(child => child.getBoundingClientRect())
+      return [(label.top + label.bottom) / 2, (value.top + value.bottom) / 2]
+    }))
+    assert.ok(metrics.every(([label, value]) => label === value), 'metrics labels and values share a centerline')
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width)
+  }
+
+  const nav = page.getByRole('navigation', { name: '工作区导航' })
+  await nav.getByRole('button', { name: '问题反馈' }).click()
+  const heading = page.getByRole('heading', { name: '问题反馈与电脑检查' })
+  const kernel = page.getByText('KernelSU 组件（实验）', { exact: true })
+  await kernel.click()
+  const scroll = page.getByRole('region', { name: '工作区内容' })
+  await scroll.evaluate(el => { el.scrollTop = 0 })
+  const header = page.locator('.workspace-header')
+  const titleY = (await header.boundingBox())?.y
+  const scrollTop = await scroll.evaluate(el => {
+    const viewport = el.getBoundingClientRect()
+    return { top: viewport.top, hasOverflow: el.scrollHeight > el.clientHeight,
+      hasGutter: Math.abs(viewport.width - el.clientWidth) > 1, rootHasOverflow: document.documentElement.scrollHeight > innerHeight }
+  })
+  const headingBox = await heading.boundingBox()
+  assert.ok(headingBox && headingBox.y >= scrollTop.top, 'diagnostics heading starts below the titlebar')
+  assert.equal(scrollTop.hasOverflow, true)
+  assert.equal(scrollTop.hasGutter, false)
+  assert.equal(scrollTop.rootHasOverflow, false)
+  await scroll.focus()
+  await page.keyboard.press('End')
+  await page.waitForFunction(() => {
+    const el = document.querySelector('.workspace-scroll')!
+    return el.scrollTop >= el.scrollHeight - el.clientHeight - 1
+  })
+  assert.equal((await header.boundingBox())?.y, titleY, 'native chrome does not scroll')
+  const importButton = page.getByRole('button', { name: '使用我自己的文件…' }).last()
+  await importButton.scrollIntoViewIfNeeded()
+  const buttonBox = await importButton.boundingBox()
+  assert.ok(buttonBox && buttonBox.y >= scrollTop.top && buttonBox.y + buttonBox.height <= 600)
+  await nav.getByRole('button', { name: '实例工作台' }).click()
+  assert.equal(await scroll.evaluate(el => el.scrollTop), 0)
 })

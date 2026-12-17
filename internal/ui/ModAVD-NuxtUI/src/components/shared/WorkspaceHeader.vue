@@ -26,7 +26,7 @@ const pages = [
 </script>
 
 <template>
-  <header class="workspace-header pointer-events-none sticky top-0 z-20 select-none">
+  <header class="workspace-header pointer-events-none relative z-20 select-none">
     <div
       data-workspace-titlebar
       class="workspace-title-layout pointer-events-auto px-4 sm:px-6"
