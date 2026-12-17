@@ -20,13 +20,13 @@ pnpm typecheck
 pnpm test
 ```
 
-`pnpm typecheck` 通过 `vue-tsc --noEmit` 执行严格 TypeScript 类型检查；测试默认用本机 Microsoft Edge（非 Windows 可用 `MODAVD_UI_TEST_CHROMIUM` 指定 Chromium 可执行文件）检查生产静态资源、表单交互、严格 CSP（`style-src 'self'`）和 0 外部请求。`pnpm build` 输出到 `../web/dev/nuxtui/`；以 `--dev` 启动管理器后，可在 Go 服务的 `/dev/nuxtui/` 打开页面。给 `MODAVD_UI_TEST_URL` 设置该地址即可让测试直接访问 Go 服务。
+`pnpm typecheck` 通过 `vue-tsc --noEmit` 执行严格 TypeScript 类型检查；测试默认用本机 Microsoft Edge（非 Windows 可用 `MODAVD_UI_TEST_CHROMIUM` 指定 Chromium 可执行文件）检查生产静态资源、表单交互、严格 CSP（`style-src 'self'`）和 0 外部请求。`pnpm build` 输出到 `../web/dev/nuxtui/`；以 `--dev` 启动管理器后，可在 Go 服务的 `/dev/nuxtui/` 打开页面。CI 与发版共用 `pnpm test:browser`。这些回归启动隔离的本地预览服务，管理器 API 由测试模拟，不访问真实实例。
 
 Vite 将 Nuxt UI 4.13.1 的运行时配色插件替换为静态 CSS（`src/static-theme.ts` + `src/theme.css`），兼容管理器现有的 `style-src 'self'`，所有图标内联打包离线可用。
 
 ## 独立版 EXE 构建
 
-`pnpm build:standalone` 输出根路径 `/` 资源到 `dist-standalone/`，可直接替换干净构建副本的 `internal/ui/web/`（保留原 `assets/` 图标文件），再在副本根目录运行 `pwsh -NoProfile -File build.ps1` 生成可运行于真实环境的独立版 `ModAVD.exe`（不改动仓库跟踪的 `internal/ui/web/`）。
+`pnpm build:standalone` 输出根路径 `/` 资源到 `dist-standalone/`，可直接替换干净构建副本的 `internal/ui/web/`（保留原 `assets/` 图标文件），再在副本根目录运行 `pwsh -NoProfile -File build.ps1` 生成可运行于真实环境的独立版 `ModAVD.exe`（不改动仓库跟踪的 `internal/ui/web/`）。独立 EXE 中可通过「设置 → 第三方许可」查看随前端嵌入的 Amazing Glass 完整许可。
 
 ## 原版页面渐进装配（manager 模式）
 

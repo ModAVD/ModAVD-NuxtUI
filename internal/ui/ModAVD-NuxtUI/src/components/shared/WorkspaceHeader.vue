@@ -29,7 +29,7 @@ const pages = [
   <header class="workspace-header pointer-events-none sticky top-0 z-20 select-none">
     <div
       data-workspace-titlebar
-      class="workspace-title-layout pointer-events-auto mx-auto max-w-7xl px-4 sm:px-6"
+      class="workspace-title-layout pointer-events-auto px-4 sm:px-6"
       @mousedown="startWindowDrag"
       @dblclick="onTitlebarDblClick"
     >

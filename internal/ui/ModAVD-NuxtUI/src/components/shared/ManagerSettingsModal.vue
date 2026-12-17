@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
+import amazingGlassLicense from '../../vendor/amazing-glass/LICENSE?raw'
 import type { SurfaceMaterial, ModAVDStore } from '../../data/store'
 
 const props = withDefaults(defineProps<{
@@ -20,13 +21,13 @@ const emit = defineEmits<{
 }>()
 
 const ms = computed(() => props.store.state.managerSettings)
-const confirmStopOpen = ref(false)
+const stopTargets = ref<Array<{ index: number; title: string }> | null>(null)
 const autoCheckedOnce = ref(false)
 
 // #428: Auto-check for updates once when opening Settings
 watch(() => props.open, (isOpen) => {
   if (!isOpen) {
-    confirmStopOpen.value = false
+    stopTargets.value = null
     return
   }
   if (!autoCheckedOnce.value && props.store.state.liveMode && !ms.value.checked && !ms.value.checking) {
@@ -80,13 +81,19 @@ const langOptions = computed<Array<{ label: string; value: string }>>(() => {
 
 function onClickInstall(): void {
   if (!canClickInstall.value) return
-  if (runningInstances.value.length > 0 && !confirmStopOpen.value) {
-    confirmStopOpen.value = true
+  const targets = runningInstances.value.map(({ index, title }) => ({ index, title }))
+  if (targets.length > 0) {
+    stopTargets.value = targets
     return
   }
-  confirmStopOpen.value = false
-  const confirmed = runningInstances.value.map((i) => i.index)
-  void props.store.applyUpdateNow(confirmed)
+  void props.store.applyUpdateNow([])
+}
+
+function confirmStopAndUpdate(): void {
+  const targets = stopTargets.value
+  if (!canClickInstall.value || !targets) return
+  stopTargets.value = null
+  void props.store.applyUpdateNow(targets.map(({ index }) => index))
 }
 
 function onSaveCdk(): void {
@@ -128,7 +135,7 @@ function onSelectLanguage(val: unknown): void {
                 label="检查更新"
                 :loading="ms.checking"
                 :disabled="updateBusy"
-                @click="confirmStopOpen = false; store.checkUpdate()"
+                @click="stopTargets = null; store.checkUpdate()"
               />
               <UButton
                 size="xs"
@@ -168,13 +175,13 @@ function onSelectLanguage(val: unknown): void {
           </div>
 
           <div
-            v-else-if="confirmStopOpen && runningInstances.length > 0"
+            v-else-if="stopTargets"
             class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 p-3 text-xs text-amber-900 dark:text-amber-200"
           >
-            <span>有 {{ runningInstances.length }} 台实例正在运行，全部安全关机后再更新？</span>
+            <span class="break-all">更新前将关闭：{{ stopTargets.map(({ title, index }) => `${title}（#${index}）`).join("、") }}。继续吗？</span>
             <div class="flex items-center gap-1.5">
-              <UButton size="xs" color="neutral" variant="ghost" label="取消" @click="confirmStopOpen = false" />
-              <UButton size="xs" color="primary" icon="i-lucide-power" label="关机并更新" @click="onClickInstall" />
+              <UButton size="xs" color="neutral" variant="ghost" label="取消" @click="stopTargets = null" />
+              <UButton size="xs" color="primary" icon="i-lucide-power" label="关机并更新" :disabled="!canClickInstall" @click="confirmStopAndUpdate" />
             </div>
           </div>
 
@@ -291,6 +298,12 @@ function onSelectLanguage(val: unknown): void {
               />
             </div>
           </div>
+
+          <details class="border-t border-(--ui-border) pt-3">
+            <summary class="cursor-pointer font-medium text-(--ui-text-highlighted)">第三方许可 / Third-party licenses</summary>
+            <p class="mt-2 font-medium">Amazing Glass (MIT)</p>
+            <pre class="mt-1 whitespace-pre-wrap break-words text-(--ui-text-muted)">{{ amazingGlassLicense }}</pre>
+          </details>
         </section>
       </div>
     </template>

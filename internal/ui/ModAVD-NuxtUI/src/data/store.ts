@@ -326,7 +326,7 @@ export interface ModAVDStore {
   setUpdateSource: (source: UpdateSource) => Promise<void>
   saveCdk: (value: string) => Promise<void>
   checkUpdate: () => Promise<void>
-  applyUpdateNow: (confirmed?: number[]) => Promise<boolean>
+  applyUpdateNow: (confirmed: readonly number[]) => Promise<boolean>
   cancelJob: (id: string) => Promise<void>
   togglePlayStore: (inst: Instance) => Promise<void>
   importPlayStore: (files: File[]) => Promise<boolean>
@@ -1627,7 +1627,7 @@ export function createModAVDStore(): ModAVDStore {
     }
   }
 
-  async function applyUpdateNow(confirmed?: number[]): Promise<boolean> {
+  async function applyUpdateNow(confirmed: readonly number[]): Promise<boolean> {
     state.managerSettings.actionError = ''
     state.managerSettings.actionAdvice = ''
     if (!state.liveMode) {
@@ -1636,8 +1636,7 @@ export function createModAVDStore(): ModAVDStore {
     }
     state.managerSettings.submitting = true
     try {
-      const body = confirmed ? { confirmed } : {}
-      const rawJob = await apiJson<RawJob>('POST', '/api/update/apply', body)
+      const rawJob = await apiJson<RawJob>('POST', '/api/update/apply', { confirmed })
       if (rawJob && rawJob.id) {
         const j = mapJob(rawJob)
         const idx = state.jobs.findIndex((x) => x.id === j.id)

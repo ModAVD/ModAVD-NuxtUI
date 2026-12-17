@@ -1,15 +1,29 @@
 <script setup lang="ts">
-import { useTemplateRef, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, useTemplateRef, watch } from 'vue'
 import { Glass } from '../../vendor/amazing-glass/glass'
 import { supportsRefraction } from '../../vendor/amazing-glass/filter'
 import '../../vendor/amazing-glass/upstream-glass.css'
 
 const props = defineProps<{ enabled: boolean; isDark: boolean }>()
 const surface = useTemplateRef<HTMLSpanElement>('surface')
+const reducedTransparency = ref(false)
+const useRefraction = computed(() => props.enabled && supportsRefraction && !reducedTransparency.value)
+let query: MediaQueryList | undefined
 let glass: Glass | undefined
 
-watch([surface, () => props.enabled], ([el, enabled], _, onCleanup) => {
-  if (!el || !enabled || !supportsRefraction) return
+function syncTransparency(): void {
+  reducedTransparency.value = query?.matches ?? false
+}
+
+onMounted(() => {
+  query = window.matchMedia('(prefers-reduced-transparency: reduce)')
+  syncTransparency()
+  query.addEventListener('change', syncTransparency)
+})
+onUnmounted(() => query?.removeEventListener('change', syncTransparency))
+
+watch([surface, useRefraction], ([el, enabled], _, onCleanup) => {
+  if (!el || !enabled) return
   // The existing amazing-glass clear preset supplies the optics. Restrict
   // blur, bevel width and depth for this small desktop navigation capsule.
   const lens = new Glass(el, {
@@ -32,6 +46,6 @@ watch(() => props.isDark, (dark) => glass?.setTone(dark ? 'dark' : 'light'))
     ref="surface"
     aria-hidden="true"
     class="workspace-nav-lens"
-    :data-refractive="enabled && supportsRefraction ? 'true' : undefined"
+    :data-refractive="useRefraction ? 'true' : undefined"
   />
 </template>

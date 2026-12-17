@@ -1,19 +1,9 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { chromium } from 'playwright-core'
-import { preview } from 'vite'
+import { startBrowserPreview } from './browser-preview.ts'
 
 test('诊断弹窗向管理器提交明确的实例选择，完整报告需单独授权', async (t) => {
-  const server = await preview({
-    configFile: 'vite.config.ts',
-    preview: { host: '127.0.0.1', port: 0 },
-  })
-  t.after(() => server.close())
-  const baseUrl = server.resolvedUrls?.local[0]
-  assert.ok(baseUrl)
-  const executablePath = process.env.MODAVD_UI_TEST_CHROMIUM
-  const browser = await chromium.launch(executablePath ? { executablePath } : { channel: 'msedge' })
-  t.after(() => browser.close())
+  const { browser, baseUrl } = await startBrowserPreview(t)
 
   async function openDiagnostics(supportsBugReport: boolean) {
     const page = await browser.newPage()

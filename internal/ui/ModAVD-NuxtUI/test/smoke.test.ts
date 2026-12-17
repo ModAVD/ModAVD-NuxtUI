@@ -1,27 +1,11 @@
 import assert from 'node:assert/strict'
+import { readFile } from 'node:fs/promises'
 import { test } from 'node:test'
-import { chromium } from 'playwright-core'
-import { preview } from 'vite'
 import { instanceProgressPercent, jobProgressPercent } from '../src/data/progress.ts'
-
-const launchBrowser = () => chromium.launch(process.env.MODAVD_UI_TEST_CHROMIUM
-  ? { executablePath: process.env.MODAVD_UI_TEST_CHROMIUM }
-  : { channel: 'msedge' })
-
-const contentSecurityPolicy =
-  "default-src 'self'; img-src 'self' blob: data:; style-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+import { contentSecurityPolicy, startBrowserPreview } from './browser-preview.ts'
 
 test('renders the unified manager in clear glass and frosted materials offline, without CSP violations', async (t) => {
-  const server = await preview({
-    configFile: 'vite.config.ts',
-    preview: { host: '127.0.0.1', port: 0, headers: { 'Content-Security-Policy': contentSecurityPolicy } },
-  })
-  t.after(() => server.close())
-  const baseUrl = server.resolvedUrls?.local[0]
-  assert.ok(baseUrl, 'Vite preview must expose a local URL')
-
-  const browser = await launchBrowser()
-  t.after(() => browser.close())
+  const { browser, baseUrl } = await startBrowserPreview(t)
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } })
   page.setDefaultTimeout(10000)
   page.setDefaultNavigationTimeout(25000)
@@ -162,6 +146,10 @@ test('renders the unified manager in clear glass and frosted materials offline, 
   await preservedSearch.fill('明日方舟')
   await page.getByRole('button', { name: /^设置/ }).first().click()
   const materialSettings = page.getByRole('dialog', { name: '设置' })
+  const license = await readFile(new URL('../src/vendor/amazing-glass/LICENSE', import.meta.url), 'utf8')
+  await materialSettings.getByText('第三方许可 / Third-party licenses', { exact: true }).click()
+  const displayedLicense = materialSettings.getByText('Amazing Glass (MIT)', { exact: true }).locator('+ pre')
+  assert.equal((await displayedLicense.textContent())?.trim(), license.trim())
   await materialSettings.getByRole('button', { name: '磨砂' }).click()
   assert.equal(await page.evaluate(() => document.documentElement.dataset.material), 'frosted')
   await page.keyboard.press('Escape')
@@ -189,6 +177,11 @@ test('renders the unified manager in clear glass and frosted materials offline, 
   }
 
   assert.deepEqual(await page.evaluate(() => (window as unknown as { cspViolations: string[] }).cspViolations), [])
+  // In a maximized/wide window, the native buttons belong at the window edge, not the content edge.
+  await page.setViewportSize({ width: 1920, height: 900 })
+  const wideClose = await page.getByRole('button', { name: '关闭', exact: true }).boundingBox()
+  assert.ok(wideClose && 1920 - wideClose.x - wideClose.width <= 36)
+
   assert.deepEqual(externalRequests, [])
   assert.deepEqual(scriptErrors, [])
 })
@@ -207,15 +200,8 @@ test('normalizes per-mille boot status separately from setup and creation percen
 })
 
 test('renders live boot progress and restores the card after a rejected start', async (t) => {
-  const server = await preview({
-    configFile: 'vite.config.ts',
-    preview: { host: '127.0.0.1', port: 0, headers: { 'Content-Security-Policy': contentSecurityPolicy } },
-  })
-  const browser = await launchBrowser()
-  t.after(async () => { await browser.close(); await server.close() })
+  const { browser, baseUrl } = await startBrowserPreview(t)
   const page = await browser.newPage()
-  const baseUrl = server.resolvedUrls?.local[0]
-  assert.ok(baseUrl)
   let rejected = 0
   await page.route('**/api/**', async (route) => {
     const path = new URL(route.request().url()).pathname
@@ -249,15 +235,8 @@ test('renders live boot progress and restores the card after a rejected start', 
 })
 
 test('default liquid glass refracts real backdrop pixels; frosted and reduced-transparency remain available', async (t) => {
-  const server = await preview({
-    configFile: 'vite.config.ts',
-    preview: { host: '127.0.0.1', port: 0, headers: { 'Content-Security-Policy': contentSecurityPolicy } },
-  })
-  const browser = await launchBrowser()
-  t.after(async () => { await browser.close(); await server.close() })
+  const { browser, baseUrl } = await startBrowserPreview(t)
   const page = await browser.newPage({ viewport: { width: 1080, height: 800 } })
-  const baseUrl = server.resolvedUrls?.local[0]
-  assert.ok(baseUrl)
   await page.goto(`${baseUrl}?mock=1&theme=light`)
   const lens = page.locator('.workspace-nav-lens[data-refractive="true"]')
   await lens.waitFor()
@@ -301,8 +280,15 @@ test('default liquid glass refracts real backdrop pixels; frosted and reduced-tr
 
   const cdp = await page.context().newCDPSession(page)
   await cdp.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-transparency', value: 'reduce' }] })
-  assert.equal(await lens.locator('.ag-refract').evaluate((el) => getComputedStyle(el).backdropFilter), 'none')
-  await cdp.send('Emulation.setEmulatedMedia', { features: [] })
+  const filter = page.locator('filter[id^="ag-"]')
+  await filter.waitFor({ state: 'detached' })
+  await lens.waitFor({ state: 'detached' })
+  await page.reload()
+  assert.equal(await page.evaluate(() => matchMedia('(prefers-reduced-transparency: reduce)').matches), true)
+  assert.equal(await filter.count(), 0)
+  assert.equal(await page.evaluate(() => document.documentElement.dataset.material), 'glass')
+  await cdp.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-transparency', value: 'no-preference' }] })
+  await filter.waitFor({ state: 'attached' })
   await cdp.detach()
   await page.goto(`${baseUrl}?mock=1&material=frosted`)
   assert.equal(await page.locator('.workspace-nav-lens').evaluate((el) => getComputedStyle(el).backdropFilter), 'blur(6px)')
@@ -310,16 +296,9 @@ test('default liquid glass refracts real backdrop pixels; frosted and reduced-tr
 })
 
 test('a fresh desktop opens the instance console and fetches only its selected preview', async (t) => {
-  const server = await preview({
-    configFile: 'vite.config.ts',
-    preview: { host: '127.0.0.1', port: 0, headers: { 'Content-Security-Policy': contentSecurityPolicy } },
-  })
-  const browser = await launchBrowser()
-  t.after(async () => { await browser.close(); await server.close() })
+  const { browser, baseUrl } = await startBrowserPreview(t)
   const page = await browser.newPage({ viewport: { width: 1200, height: 800 } })
   await page.clock.install()
-  const baseUrl = server.resolvedUrls?.local[0]
-  assert.ok(baseUrl)
   const requests: number[] = []
   await page.route('**/api/**', async (route) => {
     const path = new URL(route.request().url()).pathname

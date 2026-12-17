@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { chromium, type Locator } from 'playwright-core'
+import type { Locator } from 'playwright-core'
+import { launchChromium } from './browser-preview.ts'
 
 test('Nuxt UI controls drive the original manager against its development mock', async (t) => {
   const managerUrl = process.env.MODAVD_MANAGER_URL
@@ -9,7 +10,7 @@ test('Nuxt UI controls drive the original manager against its development mock',
   assert.equal(url.hostname, '127.0.0.1')
   url.searchParams.set('mock', 'normal')
 
-  const browser = await chromium.launch({ channel: 'msedge' })
+  const browser = await launchChromium()
   t.after(() => browser.close())
   const page = await browser.newPage()
   page.setDefaultTimeout(12000)
