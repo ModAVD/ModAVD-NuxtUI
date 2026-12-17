@@ -119,7 +119,7 @@ async function submit(): Promise<void> {
     title="新建模拟器实例"
     description="语言与时区将按宿主机自动初始化一次，之后可在安卓系统内自由修改。"
     :ui="{
-      overlay: 'fixed inset-0 z-60 bg-black/55 backdrop-blur-xs',
+      overlay: 'fixed inset-0 z-60 bg-black/55',
       content: 'z-[61] sm:max-w-2xl bg-(--ui-bg-elevated) ring-1 ring-(--ui-border-accented) shadow-2xl',
     }"
     @update:open="emit('update:open', $event)"

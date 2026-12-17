@@ -150,7 +150,7 @@ const diskPercent = computed(() => {
     :title="`实例设置 · ${instance.title} · ${instance.name}`"
     :description="`ADB ${instance.adb || '未分配'} · 硬件与显示参数修改将在下次开机生效`"
     :ui="{
-      overlay: 'fixed inset-0 z-60 bg-black/55 backdrop-blur-xs',
+      overlay: 'fixed inset-0 z-60 bg-black/55',
       content: 'z-[61] sm:max-w-2xl bg-(--ui-bg-elevated) ring-1 ring-(--ui-border-accented) shadow-2xl',
     }"
     @update:open="emit('update:open', $event)"

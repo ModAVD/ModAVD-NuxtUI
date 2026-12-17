@@ -1,5 +1,5 @@
 /* Complete static color tokens for Nuxt UI v4 (CSP style-src 'self' safe)
-   Supports Light + Dark mode for V1 Warm Atelier (Normal & Liquid Glass). */
+   Shared light and dark palettes for both workspace materials. */
 
 @layer theme {
   :root,
@@ -68,30 +68,28 @@
     --ui-color-error-900: var(--color-rose-900);
     --ui-color-error-950: var(--color-rose-950);
 
-    /* Warm Atelier Coral + Cocoa Neutrals */
-    --ui-color-primary-50: #fff5f3;
-    --ui-color-primary-100: #ffe8e3;
-    --ui-color-primary-200: #ffd4cb;
-    --ui-color-primary-300: #ffb4a4;
-    --ui-color-primary-400: #f78772;
-    --ui-color-primary-500: #e86452;
-    --ui-color-primary-600: #d14937;
-    --ui-color-primary-700: #b03a2a;
-    --ui-color-primary-800: #913226;
-    --ui-color-primary-900: #782e25;
-    --ui-color-primary-950: #41140f;
-
-    --ui-color-neutral-50: #faf7f4;
-    --ui-color-neutral-100: #f3ede6;
-    --ui-color-neutral-200: #e7ddd2;
-    --ui-color-neutral-300: #d4c4b4;
-    --ui-color-neutral-400: #a69180;
-    --ui-color-neutral-500: #7b6659;
-    --ui-color-neutral-600: #604d43;
-    --ui-color-neutral-700: #4a3a32;
-    --ui-color-neutral-800: #2b211c;
-    --ui-color-neutral-900: #1d1613;
-    --ui-color-neutral-950: #130e0c;
+    --ui-color-primary-50: var(--color-blue-50);
+    --ui-color-primary-100: var(--color-blue-100);
+    --ui-color-primary-200: var(--color-blue-200);
+    --ui-color-primary-300: var(--color-blue-300);
+    --ui-color-primary-400: var(--color-blue-400);
+    --ui-color-primary-500: var(--color-blue-500);
+    --ui-color-primary-600: var(--color-blue-600);
+    --ui-color-primary-700: var(--color-blue-700);
+    --ui-color-primary-800: var(--color-blue-800);
+    --ui-color-primary-900: var(--color-blue-900);
+    --ui-color-primary-950: var(--color-blue-950);
+    --ui-color-neutral-50: var(--color-slate-50);
+    --ui-color-neutral-100: var(--color-slate-100);
+    --ui-color-neutral-200: var(--color-slate-200);
+    --ui-color-neutral-300: var(--color-slate-300);
+    --ui-color-neutral-400: var(--color-slate-400);
+    --ui-color-neutral-500: var(--color-slate-500);
+    --ui-color-neutral-600: var(--color-slate-600);
+    --ui-color-neutral-700: var(--color-slate-700);
+    --ui-color-neutral-800: var(--color-slate-800);
+    --ui-color-neutral-900: var(--color-slate-900);
+    --ui-color-neutral-950: var(--color-slate-950);
 
     --ui-primary: var(--ui-color-primary-500);
     --ui-secondary: var(--ui-color-secondary-500);
@@ -110,63 +108,35 @@
     --ui-error: var(--ui-color-error-400);
   }
 
-  /* V1 Normal: Warm Atelier (暖陶工坊 · 普通版) */
-  :root[data-design="v1"] {
-    --ui-radius: 0.275rem;
-    --ui-bg: #f6f1eb;
-    --ui-bg-muted: #efe7de;
-    --ui-bg-elevated: #fffdfa;
-    --ui-bg-accented: #e8ddd1;
-    --ui-border: #e6dad0;
-    --ui-border-muted: #efe6dc;
-    --ui-border-accented: #d5c5b6;
-    --ui-text-highlighted: #2e1d17;
-    --ui-text: #4c3831;
-    --ui-text-toned: #685249;
-    --ui-text-muted: #7d675e;
+  /* Interaction and contrast tokens are identical in both materials. */
+  :root[data-material] {
+    --ui-radius: 0.3125rem;
+    --ui-primary: #285b9f;
+    --ui-bg: #e9eef6;
+    --ui-bg-muted: #eef2f8;
+    --ui-bg-elevated: #f9fbff;
+    --ui-bg-accented: #e0e8f3;
+    --ui-border: #cbd7e7;
+    --ui-border-muted: #dfe6f0;
+    --ui-border-accented: #aabdd5;
+    --ui-text-highlighted: #131e30;
+    --ui-text: #27364d;
+    --ui-text-toned: #3a4d67;
+    --ui-text-muted: #4b5f79;
   }
 
-  :root[data-design="v1"].dark {
-    --ui-bg: #15110f;
-    --ui-bg-muted: #1b1512;
-    --ui-bg-elevated: #221b17;
-    --ui-bg-accented: #2e241f;
-    --ui-border: #302520;
-    --ui-border-muted: #261e1a;
-    --ui-border-accented: #45362e;
-    --ui-text-highlighted: #faf0e4;
-    --ui-text: #e2d2c3;
-    --ui-text-toned: #bfa998;
-    --ui-text-muted: #9b8577;
-  }
-
-  /* V1 Glass: Warm Atelier Liquid Glass (暖陶工坊 · 液态玻璃版) */
-  :root[data-design="v1-glass"] {
-    --ui-radius: 0.3rem;
-    --ui-bg: #f5efe8;
-    --ui-bg-muted: #ede4da;
-    --ui-bg-elevated: #fffdfa;
-    --ui-bg-accented: #e6d9cb;
-    --ui-border: rgba(120, 78, 60, 0.16);
-    --ui-border-muted: rgba(120, 78, 60, 0.1);
-    --ui-border-accented: rgba(120, 78, 60, 0.28);
-    --ui-text-highlighted: #261611;
-    --ui-text: #442f28;
-    --ui-text-toned: #624a42;
-    --ui-text-muted: #785f56;
-  }
-
-  :root[data-design="v1-glass"].dark {
-    --ui-bg: #120e0d;
-    --ui-bg-muted: #1b1513;
-    --ui-bg-elevated: #211a17;
-    --ui-bg-accented: #302520;
-    --ui-border: rgba(255, 232, 214, 0.14);
-    --ui-border-muted: rgba(255, 232, 214, 0.08);
-    --ui-border-accented: rgba(255, 232, 214, 0.24);
-    --ui-text-highlighted: #faf0e4;
-    --ui-text: #e2d2c3;
-    --ui-text-toned: #bfa998;
-    --ui-text-muted: #9b8577;
+  :root[data-material].dark {
+    --ui-primary: #a4c9ff;
+    --ui-bg: #131b2b;
+    --ui-bg-muted: #202c41;
+    --ui-bg-elevated: #1b263a;
+    --ui-bg-accented: #293853;
+    --ui-border: #3a4b66;
+    --ui-border-muted: #293750;
+    --ui-border-accented: #536b8c;
+    --ui-text-highlighted: #f0f5ff;
+    --ui-text: #dce8f8;
+    --ui-text-toned: #bccce4;
+    --ui-text-muted: #a4b6cf;
   }
 }

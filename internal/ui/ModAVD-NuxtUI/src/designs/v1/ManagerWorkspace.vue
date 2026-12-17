@@ -1,36 +1,25 @@
 <script setup lang="ts">
 import type { DropdownMenuItem } from '@nuxt/ui'
 import { computed, ref, watch } from 'vue'
-import brandIcon from '../../../../web/assets/icon-48.png'
-import BorderBeam from '../../components/inspira/BorderBeam.vue'
-import CardSpotlight from '../../components/inspira/CardSpotlight.vue'
-import Dock, { type DockItem } from '../../components/inspira/Dock.vue'
-import NumberTicker from '../../components/inspira/NumberTicker.vue'
-import ShimmerButton from '../../components/inspira/ShimmerButton.vue'
 import type { FeatureAction, FeatureKind } from '../../components/shared/InstanceFeatureModal.vue'
 import OptionalComponentsList from '../../components/shared/OptionalComponentsList.vue'
 import ScreenPreview from '../../components/shared/ScreenPreview.vue'
-import WindowControls from '../../components/shared/WindowControls.vue'
+import WorkspaceSummary from '../../components/shared/WorkspaceSummary.vue'
 import type { ActiveView, DiagnosticItem, Instance, InstanceStatus, ModAVDStore } from '../../data/store'
-import { onTitlebarDblClick, startWindowDrag } from '../../utils/windowHost'
 
 type BadgeColor = 'primary' | 'secondary' | 'success' | 'info' | 'warning' | 'error' | 'neutral'
 
 const props = withDefaults(defineProps<{
   store: ModAVDStore
-  isDark?: boolean
   activeView?: ActiveView
 }>(), {
-  isDark: false,
   activeView: 'instances',
 })
 
 const emit = defineEmits<{
-  'toggle-theme': []
   'update:activeView': [view: ActiveView]
   'open-create': []
   'open-settings': [inst: Instance]
-  'open-manager-settings': []
   'open-components-fetch': [playStore?: boolean]
   'open-collect': [preselect: number | null]
   'open-feature': [inst: Instance, feature: FeatureKind, action: FeatureAction]
@@ -40,7 +29,7 @@ const emit = defineEmits<{
 
 const {
   state, stats, filteredInstances, flashNotice, setViewMode,
-  refreshCheck, togglePower, openRootFolder, openHomepage, openCollectFolder, copyReportConfig, compactDisk, copyGsfId, formatUptime,
+  refreshCheck, togglePower, openCollectFolder, copyReportConfig, compactDisk, copyGsfId, formatUptime,
 } = props.store
 
 const copiedIndex = ref(-1)
@@ -53,27 +42,6 @@ watch(
   },
   { immediate: true },
 )
-
-const spotlightColor = computed(() =>
-  props.isDark ? 'rgba(247, 135, 114, 0.14)' : 'rgba(232, 100, 82, 0.11)',
-)
-
-const vulkanSubtitle = computed(() => {
-  if (state.vulkanSummary) return state.vulkanSummary
-  return state.checkLoaded ? '暂未获取到显卡信息' : '正在检查硬件…'
-})
-
-const diskSubtitle = computed(() => {
-  if (stats.value.lowDiskCount > 0) return `${stats.value.lowDiskCount} 台数据盘余量偏低`
-  if (state.diskCheckSummary) return state.diskCheckSummary
-  return state.checkLoaded ? '宿主盘余量暂不可用' : '正在探测磁盘…'
-})
-
-const queueSubtitle = computed(() => {
-  if (stats.value.proxyErrorCount > 0) return `项进行中 · ${stats.value.proxyErrorCount} 项代理告警`
-  if (stats.value.failedJobs > 0) return `项进行中 · ${stats.value.failedJobs} 项任务失败`
-  return '项进行中 · 暂无异常告警'
-})
 
 const checkSummary = computed<{ title: string; sub: string; badge: string; color: BadgeColor; icon: string }>(() => {
   if (!state.checkLoaded) {
@@ -119,24 +87,15 @@ const sseMeta = computed<{ label: string; color: BadgeColor }>(() => {
   return { label: 'SSE 未连接', color: 'neutral' }
 })
 
-const dockItems = computed<DockItem[]>(() => [
-  { id: 'instances', label: '实例工作台', icon: 'i-lucide-layout-grid', badge: stats.value.online || undefined, active: props.activeView === 'instances' },
-  { id: 'diagnostics', label: '问题反馈', icon: 'i-lucide-life-buoy', badge: stats.value.blockingFailedCount || undefined, active: props.activeView === 'diagnostics' },
-  { id: 'activity', label: '活动日志', icon: 'i-lucide-activity', badge: stats.value.runningJobs || undefined, active: props.activeView === 'activity' },
-  { id: 'manager-settings', label: '设置', icon: 'i-lucide-settings', active: false },
-  { id: 'create', label: '新建实例', icon: 'i-lucide-plus', active: false },
-])
-
-function onDockSelect(id: string): void {
-  if (id === 'create') emit('open-create')
-  else if (id === 'manager-settings') emit('open-manager-settings')
-  else if (id === 'instances' || id === 'diagnostics' || id === 'activity') emit('update:activeView', id)
-}
-
-// #376: Copy full ADB address and notify "已复制 127.0.0.1:xxxxx"
-function copyAdb(inst: Instance): void {
+async function copyAdb(inst: Instance): Promise<void> {
   if (!inst.adb) return
-  navigator.clipboard?.writeText(inst.adb).catch(() => {})
+  try {
+    if (!navigator.clipboard) throw new Error('Clipboard unavailable')
+    await navigator.clipboard.writeText(inst.adb)
+  } catch {
+    flashNotice(`无法复制，ADB 地址：${inst.adb}`)
+    return
+  }
   copiedIndex.value = inst.index
   flashNotice(`已复制 ${inst.adb}`)
   setTimeout(() => {
@@ -144,7 +103,8 @@ function copyAdb(inst: Instance): void {
   }, 1500)
 }
 
-function statusMeta(status: InstanceStatus): { label: string; color: BadgeColor; dot: string } {
+function statusMeta(status: InstanceStatus, stopping = false): { label: string; color: BadgeColor; dot: string } {
+  if (stopping) return { label: '关机中', color: 'warning', dot: 'bg-amber-500' }
   if (status === 'online') return { label: '运行中', color: 'success', dot: 'bg-emerald-500' }
   if (status === 'starting') return { label: '开机中', color: 'warning', dot: 'bg-amber-500' }
   if (status === 'creating') return { label: '新建中', color: 'warning', dot: 'bg-amber-500' }
@@ -164,6 +124,7 @@ const coreComponents = computed(() =>
 )
 
 function onCardScreenActivate(inst: Instance): void {
+  if (inst.stopping) return
   if (inst.status === 'online') {
     emit('open-viewer', inst)
     return
@@ -206,7 +167,7 @@ function menuItems(inst: Instance): DropdownMenuItem[][] {
           : []),
       ]
   const powerItems: DropdownMenuItem[] = [
-    ...(inst.status === 'online' || inst.status === 'starting'
+    ...(!inst.stopping && (inst.status === 'online' || inst.status === 'starting')
       ? [
           {
             label: '关机',
@@ -215,15 +176,15 @@ function menuItems(inst: Instance): DropdownMenuItem[][] {
           } satisfies DropdownMenuItem,
         ]
       : []),
-    // #370: force stop warning hint + detailed hover title
-    {
+    // #370: force stop is available only while an existing instance is active.
+    ...(!inst.stopping && (inst.status === 'online' || inst.status === 'starting') ? [{
       label: '强制关机',
       description: '除非卡死，不建议用',
       title: '不等安卓关机，直接结束模拟器；关机后写的数据可能丢，下次开机可能多做一遍磁盘检查',
       icon: 'i-lucide-zap',
       color: 'error',
       onSelect: () => { void togglePower(inst, true) },
-    },
+    } satisfies DropdownMenuItem] : []),
   ]
   return [
     [
@@ -246,110 +207,10 @@ function menuItems(inst: Instance): DropdownMenuItem[][] {
 </script>
 
 <template>
-  <div class="min-h-screen bg-(--ui-bg) pb-24 text-(--ui-text) transition-colors duration-200">
-    <!-- #367 #369 #381 #382: Topbar (also serves as frameless window drag bar) -->
-    <header
-      class="sticky top-0 z-20 border-b border-(--ui-border) bg-(--ui-bg)/90 backdrop-blur-xl select-none"
-      @mousedown="startWindowDrag"
-      @dblclick="onTitlebarDblClick"
-    >
-      <div class="mx-auto flex max-w-7xl items-center justify-between gap-3 px-5 py-2.5">
-        <!-- Left: Clickable ModAVD -> default browser GitHub (#382), non-clickable version (#380), root chip (#367) -->
-        <div class="flex min-w-0 items-center gap-2.5">
-          <button
-            type="button"
-            title="在浏览器里打开 GitHub 页 (https://github.com/ModAVD/ModAVD)"
-            class="group flex shrink-0 cursor-pointer items-center gap-2.5 rounded-xl px-1.5 py-1 transition-colors hover:bg-(--ui-bg-muted)"
-            @click="openHomepage"
-          >
-            <img :src="brandIcon" alt="ModAVD" class="size-7 rounded-lg shadow-xs ring-1 ring-(--ui-border-accented)" />
-            <span class="text-sm font-bold tracking-tight text-(--ui-text-highlighted) group-hover:text-(--ui-primary)">ModAVD</span>
-          </button>
-
-          <UBadge
-            v-if="state.version"
-            color="primary"
-            variant="subtle"
-            size="xs"
-            class="shrink-0 font-mono select-none"
-            :title="state.buildId ? `模拟器构建 ${state.buildId}` : 'ModAVD 版本'"
-          >
-            v{{ state.version }}
-          </UBadge>
-
-          <!-- #367: Root directory moved next to title -->
-          <button
-            type="button"
-            title="在资源管理器里打开根目录"
-            class="inline-flex min-w-0 cursor-pointer items-center gap-1.5 rounded-lg px-2 py-1 font-mono text-[11px] text-(--ui-text-muted) transition-colors hover:bg-(--ui-bg-muted) hover:text-(--ui-text-highlighted)"
-            @click="openRootFolder"
-          >
-            <UIcon name="i-lucide-folder-open" class="size-3.5 shrink-0" />
-            <span class="truncate">{{ state.root || (state.loaded ? '未知目录' : '正在连接后台…') }}</span>
-          </button>
-        </div>
-
-        <!-- Right: Feedback (#367 #381 with red badge if blocking checks fail), Activity, Settings gear (#369), Theme, Create -->
-        <div class="flex shrink-0 items-center gap-1.5">
-          <UButton
-            color="neutral"
-            variant="ghost"
-            size="xs"
-            icon="i-lucide-life-buoy"
-            @click="emit('update:activeView', 'diagnostics')"
-          >
-            <span>问题反馈</span>
-            <UBadge
-              v-if="stats.blockingFailedCount > 0"
-              color="error"
-              variant="solid"
-              size="xs"
-              class="ml-1"
-              title="有必需环境检查项未通过"
-            >
-              {{ stats.blockingFailedCount }}
-            </UBadge>
-          </UButton>
-          <UButton
-            color="neutral"
-            variant="ghost"
-            size="xs"
-            icon="i-lucide-activity"
-            @click="emit('update:activeView', 'activity')"
-          >
-            <span>活动</span>
-            <UBadge v-if="stats.runningJobs" color="warning" variant="solid" size="xs" class="ml-1">{{ stats.runningJobs }}</UBadge>
-          </UButton>
-          <UButton
-            color="neutral"
-            variant="ghost"
-            size="xs"
-            icon="i-lucide-settings"
-            @click="emit('open-manager-settings')"
-          >
-            <span>设置</span>
-            <span
-              v-if="state.managerSettings.hasUpdate"
-              class="ml-1 size-1.5 rounded-full bg-rose-500"
-              title="有新版本可更新"
-            />
-          </UButton>
-          <UButton
-            color="neutral"
-            variant="ghost"
-            size="xs"
-            square
-            :icon="isDark ? 'i-lucide-sun' : 'i-lucide-moon'"
-            :aria-label="isDark ? '切换浅色模式' : '切换深色模式'"
-            @click="emit('toggle-theme')"
-          />
-          <ShimmerButton label="新建实例" icon="i-lucide-plus" size="sm" class="ml-1" @click="emit('open-create')" />
-          <WindowControls variant="normal" />
-        </div>
-      </div>
-    </header>
-
-    <main class="mx-auto max-w-7xl space-y-5 px-6 pt-5">
+  <div
+    class="min-h-[calc(100vh-5.5rem)] pb-8 text-(--ui-text)"
+  >
+    <main class="mx-auto max-w-7xl space-y-4 px-4 pt-4 sm:px-6">
       <!-- #381: Blocking environment check banner on main page -->
       <div
         v-if="state.checkLoaded && stats.blockingFailedCount > 0 && activeView === 'instances'"
@@ -381,92 +242,37 @@ function menuItems(inst: Instance): DropdownMenuItem[][] {
         </div>
       </div>
 
-      <!-- Top Bento Telemetry Strip (100% live data / honest unavailable states) -->
-      <section class="grid gap-3.5 sm:grid-cols-2 lg:grid-cols-4">
-        <div class="rounded-2xl border border-(--ui-border) bg-(--ui-bg-elevated) p-4 shadow-xs">
-          <div class="flex items-center justify-between">
-            <span class="text-xs font-medium text-(--ui-text-muted)">在线实例</span>
-            <span class="flex size-8 items-center justify-center rounded-xl bg-emerald-500/12 text-emerald-600 dark:text-emerald-400">
-              <UIcon name="i-lucide-monitor-play" class="size-4" />
-            </span>
-          </div>
-          <div class="mt-2 flex items-baseline gap-1.5">
-            <NumberTicker :value="stats.online" class="text-2xl font-bold text-(--ui-text-highlighted)" />
-            <span class="truncate text-xs text-(--ui-text-muted)">
-              / 共 {{ stats.total }} 台<template v-if="stats.starting">（{{ stats.starting }} 台开机中）</template>
-            </span>
-          </div>
-        </div>
-
-        <div class="rounded-2xl border border-(--ui-border) bg-(--ui-bg-elevated) p-4 shadow-xs">
-          <div class="flex items-center justify-between">
-            <span class="text-xs font-medium text-(--ui-text-muted)">活跃内存占用</span>
-            <span class="flex size-8 items-center justify-center rounded-xl bg-(--ui-primary)/12 text-(--ui-primary)">
-              <UIcon name="i-lucide-memory-stick" class="size-4" />
-            </span>
-          </div>
-          <div class="mt-2 flex items-baseline gap-1.5">
-            <NumberTicker :value="stats.activeMemGb" suffix=" GB" class="shrink-0 text-2xl font-bold text-(--ui-text-highlighted)" />
-            <span class="truncate text-xs text-(--ui-text-muted)" :title="vulkanSubtitle">{{ vulkanSubtitle }}</span>
-          </div>
-        </div>
-
-        <div class="rounded-2xl border border-(--ui-border) bg-(--ui-bg-elevated) p-4 shadow-xs">
-          <div class="flex items-center justify-between">
-            <span class="text-xs font-medium text-(--ui-text-muted)">宿主可用空间</span>
-            <span class="flex size-8 items-center justify-center rounded-xl bg-amber-500/12 text-amber-600 dark:text-amber-400">
-              <UIcon name="i-lucide-hard-drive" class="size-4" />
-            </span>
-          </div>
-          <div class="mt-2 flex items-baseline gap-1.5">
-            <NumberTicker
-              v-if="state.hostFreeGb !== null"
-              :value="state.hostFreeGb"
-              :decimals="1"
-              suffix=" GB"
-              class="shrink-0 text-2xl font-bold text-(--ui-text-highlighted)"
-            />
-            <span v-else class="shrink-0 text-xl font-bold text-(--ui-text-muted)">暂无数据</span>
-            <span class="truncate text-xs text-(--ui-text-muted)" :title="diskSubtitle">{{ diskSubtitle }}</span>
-          </div>
-        </div>
-
-        <div class="rounded-2xl border border-(--ui-border) bg-(--ui-bg-elevated) p-4 shadow-xs">
-          <div class="flex items-center justify-between">
-            <span class="text-xs font-medium text-(--ui-text-muted)">后台活动队列</span>
-            <span class="flex size-8 items-center justify-center rounded-xl bg-sky-500/12 text-sky-600 dark:text-sky-400">
-              <UIcon name="i-lucide-activity" class="size-4" />
-            </span>
-          </div>
-          <div class="mt-2 flex items-baseline gap-1.5">
-            <NumberTicker :value="stats.runningJobs" class="shrink-0 text-2xl font-bold text-(--ui-text-highlighted)" />
-            <span class="truncate text-xs text-(--ui-text-muted)">{{ queueSubtitle }}</span>
-          </div>
-        </div>
-      </section>
-
       <!-- VIEW 1: INSTANCES WORKBENCH -->
       <template v-if="activeView === 'instances'">
-        <div class="flex flex-wrap items-center justify-between gap-3">
-          <div class="flex items-center gap-2.5">
-            <h1 class="text-lg font-bold tracking-tight text-(--ui-text-highlighted)">模拟器实例</h1>
+        <div class="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h1 class="text-xl font-bold tracking-tight text-(--ui-text-highlighted)">模拟器实例</h1>
+            <p v-if="state.loaded && !state.loadError" class="mt-0.5 text-xs text-(--ui-text-muted)">显示 {{ filteredInstances.length }} / {{ stats.total }} 台</p>
+          </div>
+          <UButton label="新建实例" icon="i-lucide-plus" @click="emit('open-create')" />
+        </div>
+        <WorkspaceSummary :store="store" />
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex min-w-0 flex-1 items-center gap-2">
             <UInput
               v-model="state.searchQuery"
               icon="i-lucide-search"
               placeholder="搜索实例名、端口…"
+              aria-label="搜索模拟器实例"
               size="sm"
-              class="w-56"
+              class="w-full sm:max-w-72"
             />
           </div>
 
-          <div class="flex items-center gap-2">
+          <div class="flex flex-wrap items-center gap-2">
             <!-- Status Filter -->
-            <div class="inline-flex rounded-xl border border-(--ui-border) bg-(--ui-bg-elevated) p-0.5">
+            <div class="inline-flex rounded-xl border border-(--ui-border) bg-(--ui-bg-elevated) p-0.5" role="group" aria-label="运行状态筛选">
               <UButton
                 size="xs"
                 :color="state.statusFilter === 'all' ? 'primary' : 'neutral'"
                 :variant="state.statusFilter === 'all' ? 'soft' : 'ghost'"
                 label="全部"
+                :aria-pressed="state.statusFilter === 'all'"
                 @click="state.statusFilter = 'all'"
               />
               <UButton
@@ -474,6 +280,7 @@ function menuItems(inst: Instance): DropdownMenuItem[][] {
                 :color="state.statusFilter === 'online' ? 'primary' : 'neutral'"
                 :variant="state.statusFilter === 'online' ? 'soft' : 'ghost'"
                 label="运行中"
+                :aria-pressed="state.statusFilter === 'online'"
                 @click="state.statusFilter = 'online'"
               />
               <UButton
@@ -481,18 +288,20 @@ function menuItems(inst: Instance): DropdownMenuItem[][] {
                 :color="state.statusFilter === 'offline' ? 'primary' : 'neutral'"
                 :variant="state.statusFilter === 'offline' ? 'soft' : 'ghost'"
                 label="已关机"
+                :aria-pressed="state.statusFilter === 'offline'"
                 @click="state.statusFilter = 'offline'"
               />
             </div>
 
             <!-- #376 #377: Card / List View Switcher -->
-            <div class="inline-flex rounded-xl border border-(--ui-border) bg-(--ui-bg-elevated) p-0.5" role="radiogroup" aria-label="视图切换">
+            <div class="inline-flex rounded-xl border border-(--ui-border) bg-(--ui-bg-elevated) p-0.5" role="group" aria-label="视图切换">
               <UButton
                 size="xs"
                 :color="state.viewMode === 'card' ? 'primary' : 'neutral'"
                 :variant="state.viewMode === 'card' ? 'soft' : 'ghost'"
                 icon="i-lucide-layout-grid"
                 label="卡片"
+                :aria-pressed="state.viewMode === 'card'"
                 @click="setViewMode('card')"
               />
               <UButton
@@ -501,6 +310,7 @@ function menuItems(inst: Instance): DropdownMenuItem[][] {
                 :variant="state.viewMode === 'list' ? 'soft' : 'ghost'"
                 icon="i-lucide-list"
                 label="列表"
+                :aria-pressed="state.viewMode === 'list'"
                 @click="setViewMode('list')"
               />
             </div>
@@ -563,7 +373,7 @@ function menuItems(inst: Instance): DropdownMenuItem[][] {
         <!-- LIST VIEW (#376 #377 #315 #305) -->
         <div
           v-else-if="state.viewMode === 'list'"
-          class="divide-y divide-(--ui-border-muted) overflow-hidden rounded-2xl border border-(--ui-border) bg-(--ui-bg-elevated) shadow-xs"
+          class="workspace-panel divide-y divide-(--ui-border-muted) overflow-hidden rounded-xl border border-(--ui-border) bg-(--ui-bg-elevated) shadow-xs"
         >
           <div
             v-for="inst in filteredInstances"
@@ -611,9 +421,9 @@ function menuItems(inst: Instance): DropdownMenuItem[][] {
                   </button>
                   <UBadge v-if="inst.headless" color="neutral" variant="soft" size="xs">无头</UBadge>
                   <UBadge v-if="inst.diagMode" color="warning" variant="subtle" size="xs">诊断模式</UBadge>
-                  <UBadge :color="statusMeta(inst.status).color" variant="soft" size="xs">
-                    <span class="mr-1 inline-block size-1.5 rounded-full" :class="statusMeta(inst.status).dot" />
-                    {{ statusMeta(inst.status).label }}
+                  <UBadge :color="statusMeta(inst.status, inst.stopping).color" variant="soft" size="xs">
+                    <span class="mr-1 inline-block size-1.5 rounded-full" :class="statusMeta(inst.status, inst.stopping).dot" />
+                    {{ statusMeta(inst.status, inst.stopping).label }}
                   </UBadge>
                   <UBadge
                     v-if="inst.proxy.enabled"
@@ -627,14 +437,14 @@ function menuItems(inst: Instance): DropdownMenuItem[][] {
                 </div>
                 <div class="mt-0.5 flex flex-wrap items-center gap-2 text-xs text-(--ui-text-muted)">
                   <span>{{ inst.config.memoryMb / 1024 }} GB · {{ inst.config.cpu }} 核 · {{ inst.config.fps }} Hz · 占 {{ inst.disk.usedGb }} GB</span>
-                  <span v-if="inst.status === 'online'">已运行 {{ formatUptime(inst.uptimeMin) }}</span>
+                  <span v-if="inst.status === 'online' && !inst.stopping">已运行 {{ formatUptime(inst.uptimeMin) }}</span>
                 </div>
               </div>
             </div>
 
             <div class="flex shrink-0 items-center gap-1.5">
               <UButton
-                v-if="inst.status === 'online'"
+                v-if="inst.status === 'online' && !inst.stopping"
                 size="xs"
                 color="neutral"
                 variant="outline"
@@ -647,8 +457,8 @@ function menuItems(inst: Instance): DropdownMenuItem[][] {
                 :color="inst.status === 'online' ? 'neutral' : 'primary'"
                 :variant="inst.status === 'online' ? 'soft' : 'solid'"
                 :icon="inst.status === 'online' ? 'i-lucide-square' : 'i-lucide-play'"
-                :label="inst.status === 'online' ? '关机' : '开机'"
-                :disabled="inst.status === 'starting' || inst.status === 'creating'"
+                :label="inst.stopping ? '关机中' : (inst.status === 'online' ? '关机' : '开机')"
+                :disabled="inst.stopping || (inst.status !== 'online' && inst.status !== 'offline')"
                 @click="togglePower(inst)"
               />
               <UButton
@@ -667,16 +477,13 @@ function menuItems(inst: Instance): DropdownMenuItem[][] {
         </div>
 
         <!-- CARD GRID (#435 #430: compact card, click screen to boot/view, robot ADB in title, ⋯ on config row) -->
-        <div v-else class="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
+        <div v-else class="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
           <template v-for="inst in filteredInstances" :key="inst.index">
-            <BorderBeam
+            <div
               v-if="inst.status === 'starting' || inst.status === 'creating'"
-              color-from="#f59e0b"
-              color-to="#e86452"
-              rounded-class="rounded-2xl"
-              class="shadow-sm"
+              class="workspace-panel workspace-card overflow-hidden rounded-xl border border-amber-500/35 bg-(--ui-bg-elevated)"
             >
-              <article class="flex h-full flex-col bg-(--ui-bg-elevated)">
+              <article class="relative z-10 flex h-full flex-col">
                 <ScreenPreview :instance="inst" />
                 <div class="flex flex-1 flex-col justify-between gap-2 px-4 py-3">
                   <div class="space-y-1">
@@ -715,19 +522,16 @@ function menuItems(inst: Instance): DropdownMenuItem[][] {
                   </div>
                   <div class="space-y-1.5">
                     <p v-if="inst.bootStep" class="truncate text-xs text-(--ui-text-toned)">{{ inst.bootStep }}</p>
-                    <UProgress :model-value="inst.bootProgress || 10" color="warning" size="sm" />
                   </div>
                 </div>
               </article>
-            </BorderBeam>
+            </div>
 
-            <CardSpotlight
+            <div
               v-else
-              :spotlight-color="spotlightColor"
-              rounded-class="rounded-2xl"
-              class="border border-(--ui-border) bg-(--ui-bg-elevated) shadow-xs hover:border-(--ui-border-accented) hover:shadow-md"
+              class="workspace-panel workspace-card overflow-hidden rounded-xl border border-(--ui-border) bg-(--ui-bg-elevated)"
             >
-              <article class="flex h-full flex-col">
+              <article class="relative z-10 flex h-full flex-col">
                 <ScreenPreview :instance="inst" clickable @activate="onCardScreenActivate(inst)" />
                 <div class="flex flex-1 flex-col gap-2 px-4 py-3">
                   <div class="space-y-1">
@@ -769,17 +573,27 @@ function menuItems(inst: Instance): DropdownMenuItem[][] {
                         <UBadge v-if="inst.headless" color="neutral" variant="soft" size="xs">无头</UBadge>
                         <UBadge v-if="inst.diagMode" color="warning" variant="subtle" size="xs">诊断模式</UBadge>
                       </div>
-                      <UBadge :color="statusMeta(inst.status).color" variant="soft" size="sm" class="shrink-0">
-                        <span class="mr-1 inline-block size-1.5 rounded-full" :class="statusMeta(inst.status).dot" />
-                        {{ statusMeta(inst.status).label }}
+                      <UBadge :color="statusMeta(inst.status, inst.stopping).color" variant="soft" size="sm" class="shrink-0">
+                        <span class="mr-1 inline-block size-1.5 rounded-full" :class="statusMeta(inst.status, inst.stopping).dot" />
+                        {{ statusMeta(inst.status, inst.stopping).label }}
                       </UBadge>
                     </div>
 
-                    <!-- #430 + #435: Snug config row right below title + ⋯ menu at right end -->
+                    <!-- Keep the primary action explicit as well as available on the preview. -->
                     <div class="flex items-center justify-between gap-2 text-xs text-(--ui-text-toned)">
                       <span class="truncate">
                         {{ inst.config.memoryMb / 1024 }} GB · {{ inst.config.cpu }} 核 · {{ inst.config.fps }} Hz · 占 {{ inst.disk.usedGb }} GB
                       </span>
+                      <div class="flex shrink-0 items-center gap-1">
+                        <UButton
+                          v-if="!inst.stopping && (inst.status === 'online' || inst.status === 'offline')"
+                          size="xs"
+                          :color="inst.status === 'offline' ? 'primary' : 'neutral'"
+                          variant="soft"
+                          :icon="inst.status === 'online' ? 'i-lucide-monitor' : 'i-lucide-play'"
+                          :label="inst.status === 'online' ? '画面' : '开机'"
+                          @click="onCardScreenActivate(inst)"
+                        />
                       <UDropdownMenu :items="menuItems(inst)">
                         <UButton
                           size="xs"
@@ -791,6 +605,7 @@ function menuItems(inst: Instance): DropdownMenuItem[][] {
                           class="shrink-0"
                         />
                       </UDropdownMenu>
+                      </div>
                     </div>
                   </div>
 
@@ -823,7 +638,7 @@ function menuItems(inst: Instance): DropdownMenuItem[][] {
                   </div>
                 </div>
               </article>
-            </CardSpotlight>
+            </div>
           </template>
         </div>
       </template>
@@ -844,7 +659,7 @@ function menuItems(inst: Instance): DropdownMenuItem[][] {
         <div class="grid gap-5 lg:grid-cols-12">
           <div class="space-y-4 lg:col-span-7">
             <!-- #316 #367 #381: Dedicated Issue Feedback & Diagnostics Bundle Card -->
-            <div class="rounded-2xl border border-(--ui-border) bg-(--ui-bg-elevated) p-5 shadow-xs">
+            <div class="workspace-panel rounded-xl border border-(--ui-border) bg-(--ui-bg-elevated) p-5 shadow-xs">
               <div class="flex items-start justify-between gap-3">
                 <div>
                   <h2 class="text-sm font-semibold text-(--ui-text-highlighted)">问题反馈与诊断信息</h2>
@@ -870,7 +685,7 @@ function menuItems(inst: Instance): DropdownMenuItem[][] {
             </div>
 
             <!-- #368: Collapsible Computer Check Summary (100% live from /api/check) -->
-            <div class="rounded-2xl border border-(--ui-border) bg-(--ui-bg-elevated) shadow-xs">
+            <div class="workspace-panel rounded-xl border border-(--ui-border) bg-(--ui-bg-elevated) shadow-xs">
               <button
                 type="button"
                 class="flex w-full cursor-pointer items-center justify-between gap-3 p-4 text-left"
@@ -918,7 +733,7 @@ function menuItems(inst: Instance): DropdownMenuItem[][] {
 
           <!-- #367 #379: Components live from /api/components + real fetch dialog with source selector -->
           <div class="lg:col-span-5">
-            <div class="rounded-2xl border border-(--ui-border) bg-(--ui-bg-elevated) p-5 shadow-xs">
+            <div class="workspace-panel rounded-xl border border-(--ui-border) bg-(--ui-bg-elevated) p-5 shadow-xs">
               <div class="flex items-center justify-between gap-2">
                 <h2 class="text-sm font-semibold text-(--ui-text-highlighted)">组件与扩展服务</h2>
                 <div class="flex items-center gap-1.5">
@@ -971,8 +786,7 @@ function menuItems(inst: Instance): DropdownMenuItem[][] {
             </div>
 
             <template v-for="job in state.jobs" :key="job.id">
-              <BorderBeam v-if="job.state === 'running'" color-from="#e86452" color-to="#f59e0b" rounded-class="rounded-2xl">
-                <div class="bg-(--ui-bg-elevated) p-4">
+              <div v-if="job.state === 'running'" class="workspace-panel rounded-xl border border-(--ui-border) bg-(--ui-bg-elevated) p-4">
                   <div class="flex items-center justify-between gap-2">
                     <div class="flex items-center gap-2">
                       <UBadge color="warning" variant="solid" size="xs">进行中</UBadge>
@@ -987,10 +801,9 @@ function menuItems(inst: Instance): DropdownMenuItem[][] {
                   </div>
                   <p class="mt-2 text-xs text-(--ui-text-toned)">{{ job.message }}</p>
                   <UProgress class="mt-3" :model-value="job.progress || undefined" color="primary" size="sm" />
-                </div>
-              </BorderBeam>
+              </div>
 
-              <div v-else class="rounded-2xl border border-(--ui-border) bg-(--ui-bg-elevated) p-4 shadow-xs">
+              <div v-else class="workspace-panel rounded-xl border border-(--ui-border) bg-(--ui-bg-elevated) p-4 shadow-xs">
                 <div class="flex items-center justify-between gap-2">
                   <div class="flex items-center gap-2">
                     <UBadge :color="job.state === 'done' ? 'success' : (job.state === 'canceled' ? 'neutral' : 'error')" variant="soft" size="xs">
@@ -1011,7 +824,7 @@ function menuItems(inst: Instance): DropdownMenuItem[][] {
           </div>
 
           <div class="lg:col-span-5">
-            <div class="rounded-2xl border border-(--ui-border) bg-(--ui-bg-elevated) p-4 shadow-xs">
+            <div class="workspace-panel rounded-xl border border-(--ui-border) bg-(--ui-bg-elevated) p-4 shadow-xs">
               <div class="mb-3 flex items-center justify-between">
                 <span class="flex items-center gap-2 text-sm font-semibold text-(--ui-text-highlighted)">
                   <UIcon name="i-lucide-terminal" class="size-4 text-(--ui-primary)" />
@@ -1036,11 +849,5 @@ function menuItems(inst: Instance): DropdownMenuItem[][] {
       </template>
     </main>
 
-    <!-- Floating Inspira Dock -->
-    <div class="pointer-events-none fixed inset-x-0 bottom-5 z-30 flex justify-center">
-      <div class="pointer-events-auto">
-        <Dock :items="dockItems" @select="onDockSelect" />
-      </div>
-    </div>
   </div>
 </template>

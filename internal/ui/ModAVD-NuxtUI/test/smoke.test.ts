@@ -2,11 +2,16 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { chromium } from 'playwright-core'
 import { preview } from 'vite'
+import { instanceProgressPercent, jobProgressPercent } from '../src/data/progress.ts'
+
+const launchBrowser = () => chromium.launch(process.env.MODAVD_UI_TEST_CHROMIUM
+  ? { executablePath: process.env.MODAVD_UI_TEST_CHROMIUM }
+  : { channel: 'msedge' })
 
 const contentSecurityPolicy =
   "default-src 'self'; img-src 'self' blob: data:; style-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
 
-test('renders V1 normal and V1 liquid glass with UI/UX interactions offline and zero CSP violations', async (t) => {
+test('renders the unified manager in clear glass and frosted materials offline, without CSP violations', async (t) => {
   const server = await preview({
     configFile: 'vite.config.ts',
     preview: { host: '127.0.0.1', port: 0, headers: { 'Content-Security-Policy': contentSecurityPolicy } },
@@ -15,10 +20,11 @@ test('renders V1 normal and V1 liquid glass with UI/UX interactions offline and 
   const baseUrl = server.resolvedUrls?.local[0]
   assert.ok(baseUrl, 'Vite preview must expose a local URL')
 
-  const browser = await chromium.launch({ channel: 'msedge' })
+  const browser = await launchBrowser()
   t.after(() => browser.close())
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } })
   page.setDefaultTimeout(10000)
+  await page.context().grantPermissions(['clipboard-read', 'clipboard-write'])
 
   const externalRequests: string[] = []
   const scriptErrors: string[] = []
@@ -36,19 +42,31 @@ test('renders V1 normal and V1 liquid glass with UI/UX interactions offline and 
     })
   })
 
-  for (const design of ['v1', 'v1-glass'] as const) {
+  for (const material of ['glass', 'frosted'] as const) {
     for (const theme of ['light', 'dark'] as const) {
-      const response = await page.goto(`${baseUrl}?design=${design}&theme=${theme}&mock=1`)
+      const response = await page.goto(`${baseUrl}?material=${material}&theme=${theme}&mock=1`)
       assert.ok(response)
       assert.equal(response.status(), 200)
       assert.equal(response.headers()['content-security-policy'], contentSecurityPolicy)
-      assert.equal(await page.evaluate(() => document.documentElement.dataset.design), design)
+      assert.equal(await page.evaluate(() => document.documentElement.dataset.material), material)
       assert.equal(await page.evaluate(() => document.documentElement.classList.contains('dark')), theme === 'dark')
+      assert.equal(await page.locator('.workspace-card').first().evaluate((el) => getComputedStyle(el).backdropFilter), 'none')
+      const blurredSurfaces = await page.locator('body *').evaluateAll((nodes) =>
+        nodes.filter((el) => getComputedStyle(el).backdropFilter !== 'none').length)
+      assert.ok(blurredSurfaces <= (material === 'glass' ? 0 : 1), 'no per-card blur surfaces')
+      const nav = page.getByRole('navigation', { name: '工作区导航' })
+      await nav.getByRole('button', { name: '问题反馈' }).click()
+      assert.equal(await nav.getByRole('button', { name: '问题反馈' }).getAttribute('aria-current'), 'page')
+      await page.getByRole('heading', { name: '问题反馈与电脑检查' }).waitFor()
+      await nav.getByRole('button', { name: /活动日志/ }).click()
+      assert.equal(await nav.getByRole('button', { name: /活动日志/ }).getAttribute('aria-current'), 'page')
+      await nav.getByRole('button', { name: '实例工作台' }).click()
+      await page.getByRole('heading', { name: '模拟器实例' }).waitFor()
     }
   }
 
   // Verify #315 (G badge), KernelSU badge, #305 (no GLES 3.2 on card), #376/#435 (robot ADB copy notice), #427 (live screen viewer), Card/List switch
-  await page.goto(`${baseUrl}?design=v1&theme=light&mock=1`)
+  await page.goto(`${baseUrl}?material=frosted&theme=light&mock=1`)
   assert.ok(await page.locator('[aria-label="已装 Google Play 商店"]').first().isVisible())
   assert.ok(await page.locator('[aria-label="已启用 KernelSU"]').first().isVisible())
   assert.equal(await page.getByText('GLES 3.2').count(), 0)
@@ -100,7 +118,7 @@ test('renders V1 normal and V1 liquid glass with UI/UX interactions offline and 
   await dialog.waitFor({ state: 'hidden' })
 
   // Verify #381 deep links (?open=check -> diagnostics + unified optional components (Play Store + KernelSU) + #379 fetch modal + #316 collect modal)
-  await page.goto(`${baseUrl}?design=v1-glass&theme=light&mock=1&open=check`)
+  await page.goto(`${baseUrl}?material=glass&theme=light&mock=1&open=check`)
   await page.getByText('问题反馈与电脑检查').waitFor()
   await page.getByText('Google Play 商店服务').waitFor()
   await page.getByText('KernelSU 组件（实验）').waitFor()
@@ -116,7 +134,7 @@ test('renders V1 normal and V1 liquid glass with UI/UX interactions offline and 
   await collectDlg.waitFor({ state: 'hidden' })
 
   // Verify #428 concise Settings modal + source toggle (CDK only on Mirror 酱) + toast z-index above dialog
-  await page.goto(`${baseUrl}?design=v1&theme=dark&mock=1&open=update`)
+  await page.goto(`${baseUrl}?material=frosted&theme=dark&mock=1&open=update`)
   const settingsDlg = page.getByRole('dialog', { name: '设置' })
   await settingsDlg.waitFor()
   await settingsDlg.getByText('当前版本').waitFor()
@@ -132,16 +150,94 @@ test('renders V1 normal and V1 liquid glass with UI/UX interactions offline and 
   const dlgZ = await settingsDlg.evaluate((el) => Number(getComputedStyle(el).zIndex))
   assert.ok(noticeZ > dlgZ, `expected toast z-index (${noticeZ}) > dialog z-index (${dlgZ})`)
 
+  // Settings changes material without replacing the active workspace or clearing its search.
+  await page.goto(`${baseUrl}?mock=1`)
+  assert.equal(await page.evaluate(() => document.documentElement.dataset.material), 'glass')
+  const preservedSearch = page.getByRole('textbox', { name: '搜索模拟器实例' })
+  await preservedSearch.fill('明日方舟')
+  await page.getByRole('button', { name: /^设置/ }).first().click()
+  const materialSettings = page.getByRole('dialog', { name: '设置' })
+  await materialSettings.getByRole('button', { name: '磨砂' }).click()
+  assert.equal(await page.evaluate(() => document.documentElement.dataset.material), 'frosted')
+  await page.keyboard.press('Escape')
+  assert.equal(await preservedSearch.inputValue(), '明日方舟')
+  await page.reload()
+  assert.equal(await page.evaluate(() => document.documentElement.dataset.material), 'frosted')
+
+  // Verify readable layout and working controls at narrow frameless window widths.
+  await page.setViewportSize({ width: 680, height: 680 })
   // Verify frameless window controls: hidden in normal browser, visible in frameless host
   assert.equal(await page.getByRole('button', { name: '最小化' }).count(), 0)
-  for (const design of ['v1', 'v1-glass'] as const) {
-    await page.goto(`${baseUrl}?design=${design}&theme=light&mock=1&frameless=1`)
+  for (const material of ['glass', 'frosted'] as const) {
+    await page.goto(`${baseUrl}?material=${material}&theme=light&mock=1&frameless=1`)
     assert.ok(await page.getByRole('button', { name: '最小化' }).isVisible())
     assert.ok(await page.getByRole('button', { name: '最大化' }).isVisible())
     assert.ok(await page.getByRole('button', { name: '关闭' }).isVisible())
+    const logo = await page.getByRole('button', { name: 'ModAVD' }).boundingBox()
+    const close = await page.getByRole('button', { name: '关闭' }).boundingBox()
+    assert.ok(logo && close && logo.x + logo.width < close.x && close.x + close.width <= 680)
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 680)
+    const search = page.getByRole('textbox', { name: '搜索模拟器实例' })
+    await search.fill('no-matching-instance')
+    await page.getByText('显示 0 / 6 台').waitFor()
+    await search.clear()
   }
 
   assert.deepEqual(await page.evaluate(() => (window as unknown as { cspViolations: string[] }).cspViolations), [])
   assert.deepEqual(externalRequests, [])
   assert.deepEqual(scriptErrors, [])
+})
+
+test('normalizes per-mille boot status separately from setup and creation percentages', () => {
+  assert.equal(instanceProgressPercent(1000, 20, undefined), 100)
+  assert.equal(instanceProgressPercent(680, undefined, undefined), 68)
+  assert.equal(instanceProgressPercent(50, 99, undefined), 5)
+  assert.equal(instanceProgressPercent(999, undefined, undefined), 99.9)
+  assert.equal(instanceProgressPercent(0, 37, undefined), 37)
+  assert.equal(instanceProgressPercent(undefined, undefined, 68), 68)
+  assert.equal(instanceProgressPercent(NaN, -3, undefined), 0)
+  assert.equal(jobProgressPercent(700, 1000, false), 70)
+  assert.equal(jobProgressPercent(17, 20, false), 85)
+  assert.equal(jobProgressPercent(1200, 1000, false), 100)
+})
+
+test('renders live boot progress and restores the card after a rejected start', async (t) => {
+  const server = await preview({
+    configFile: 'vite.config.ts',
+    preview: { host: '127.0.0.1', port: 0, headers: { 'Content-Security-Policy': contentSecurityPolicy } },
+  })
+  const browser = await launchBrowser()
+  t.after(async () => { await browser.close(); await server.close() })
+  const page = await browser.newPage()
+  const baseUrl = server.resolvedUrls?.local[0]
+  assert.ok(baseUrl)
+  let rejected = 0
+  await page.route('**/api/**', async (route) => {
+    const path = new URL(route.request().url()).pathname
+    if (path === '/api/instances') return route.fulfill({ json: { instances: [
+      { index: 1, title: '启动中实例', busy: 'starting', boot_progress: 680 },
+      { index: 2, title: '新建中实例', status: 'creating', creation_progress: 37 },
+      { index: 3, title: '离线实例', status: 'offline' },
+      { index: 4, title: '正在连接实例', busy: 'starting' },
+    ] } })
+    if (path === '/api/instances/3/start') {
+      rejected++
+      return route.fulfill({ status: 409, json: { error: { message: '测试：后端拒绝开机' } } })
+    }
+    if (path === '/api/events') return route.fulfill({ contentType: 'text/event-stream', body: '' })
+    return route.fulfill({ json: {} })
+  })
+  await page.goto(baseUrl)
+  const starting = page.locator('article').filter({ has: page.getByRole('heading', { name: '启动中实例' }) })
+  await starting.getByText('正在开机 · 68%').waitFor()
+  assert.equal(await starting.getByText('680%', { exact: false }).count(), 0)
+  const creating = page.locator('article').filter({ has: page.getByRole('heading', { name: '新建中实例' }) })
+  await creating.getByText('正在新建实例 · 37%').waitFor()
+  const unknown = page.locator('article').filter({ has: page.getByRole('heading', { name: '正在连接实例' }) })
+  assert.equal(await unknown.getByRole('progressbar').getAttribute('aria-valuenow'), null)
+  const offline = page.locator('article').filter({ has: page.getByRole('heading', { name: '离线实例' }) })
+  await offline.getByRole('button', { name: '开机', exact: true }).click()
+  await page.getByRole('status').filter({ hasText: '测试：后端拒绝开机' }).waitFor()
+  assert.equal(rejected, 1)
+  await offline.getByRole('button', { name: '开机', exact: true }).waitFor()
 })

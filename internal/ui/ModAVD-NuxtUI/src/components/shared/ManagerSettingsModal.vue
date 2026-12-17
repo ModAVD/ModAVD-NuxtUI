@@ -1,21 +1,21 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import type { DesignVariant, ModAVDStore } from '../../data/store'
+import type { SurfaceMaterial, ModAVDStore } from '../../data/store'
 
 const props = withDefaults(defineProps<{
   open?: boolean
   store: ModAVDStore
-  design?: DesignVariant
+  material?: SurfaceMaterial
   isDark?: boolean
 }>(), {
   open: false,
-  design: 'v1',
+  material: 'glass',
   isDark: false,
 })
 
 const emit = defineEmits<{
   'update:open': [value: boolean]
-  'update:design': [value: DesignVariant]
+  'update:material': [value: SurfaceMaterial]
   'toggle-theme': []
 }>()
 
@@ -108,7 +108,7 @@ function onSelectLanguage(val: unknown): void {
     :open="open"
     title="设置"
     :ui="{
-      overlay: 'fixed inset-0 z-60 bg-black/55 backdrop-blur-xs',
+      overlay: 'fixed inset-0 z-60 bg-black/55',
       content: 'z-[61] sm:max-w-xl bg-(--ui-bg-elevated) ring-1 ring-(--ui-border-accented) shadow-2xl',
     }"
     @update:open="emit('update:open', $event)"
@@ -251,23 +251,25 @@ function onSelectLanguage(val: unknown): void {
           </div>
 
           <div class="grid grid-cols-[5.5rem_1fr] items-center gap-3">
-            <span class="text-(--ui-text-muted)">界面风格</span>
-            <div class="grid grid-cols-2 gap-2">
+            <span class="text-(--ui-text-muted)">界面材质</span>
+            <div class="grid grid-cols-2 gap-2" role="group" aria-label="界面材质">
               <UButton
                 size="xs"
-                :color="design === 'v1' ? 'primary' : 'neutral'"
-                :variant="design === 'v1' ? 'solid' : 'outline'"
-                label="普通版"
+                :color="material === 'glass' ? 'primary' : 'neutral'"
+                :variant="material === 'glass' ? 'soft' : 'outline'"
+                :aria-pressed="material === 'glass'"
+                label="通透玻璃"
                 block
-                @click="emit('update:design', 'v1')"
+                @click="emit('update:material', 'glass')"
               />
               <UButton
                 size="xs"
-                :color="design === 'v1-glass' ? 'primary' : 'neutral'"
-                :variant="design === 'v1-glass' ? 'solid' : 'outline'"
-                label="液态玻璃版"
+                :color="material === 'frosted' ? 'primary' : 'neutral'"
+                :variant="material === 'frosted' ? 'soft' : 'outline'"
+                :aria-pressed="material === 'frosted'"
+                label="磨砂"
                 block
-                @click="emit('update:design', 'v1-glass')"
+                @click="emit('update:material', 'frosted')"
               />
             </div>
           </div>

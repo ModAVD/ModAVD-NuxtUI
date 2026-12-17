@@ -10,7 +10,7 @@
     "build:standalone": "vite build --mode standalone",
     "build:manager": "vite build --mode manager",
     "test:manager": "node --test test/manager.test.ts",
-    "test": "pnpm run typecheck && pnpm run build && node --test test/smoke.test.ts"
+    "test": "pnpm run typecheck && pnpm run build && node --test test/smoke.test.ts test/diag-collect.test.ts test/shutdown-thumbnail.test.ts"
   },
   "dependencies": {
     "@nuxt/ui": "4.13.1",

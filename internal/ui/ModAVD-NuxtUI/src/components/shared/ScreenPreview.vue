@@ -25,7 +25,7 @@ const emit = defineEmits<{
 }>()
 
 const canActivate = computed(() =>
-  props.clickable && (props.instance.status === 'online' || props.instance.status === 'offline'),
+  props.clickable && !props.instance.stopping && (props.instance.status === 'online' || props.instance.status === 'offline'),
 )
 
 function onSurfaceClick(): void {
@@ -83,8 +83,12 @@ const refreshLabel = computed(() => {
     @keydown.enter.prevent="onSurfaceClick"
     @keydown.space.prevent="onSurfaceClick"
   >
+    <div v-if="instance.stopping" class="flex h-full items-center justify-center bg-zinc-950 text-xs text-white/70">
+      正在关机…
+    </div>
+
     <!-- Online: Live real screenshot from Go backend, or stylized SVG ONLY in mock mode -->
-    <template v-if="instance.status === 'online'">
+    <template v-else-if="instance.status === 'online'">
       <div
         v-if="instance.shotUrl && !shotFailed"
         class="flex h-full w-full items-center justify-center bg-black"
@@ -182,12 +186,11 @@ const refreshLabel = computed(() => {
       <div class="pointer-events-none absolute inset-x-0 top-0 flex items-center justify-between bg-gradient-to-b from-black/65 to-transparent px-2.5 py-2 text-[10px] font-medium text-white/90">
         <span class="inline-flex items-center gap-1.5 font-mono">
           <span class="relative flex size-2">
-            <span class="absolute inline-flex h-full w-full rounded-full bg-emerald-400 inspira-pulse-ring" />
             <span class="relative inline-flex size-2 rounded-full bg-emerald-400" />
           </span>
           LIVE · {{ instance.config.fps }} Hz
         </span>
-        <span v-if="!compact" class="rounded bg-black/45 px-1.5 py-0.5 font-mono text-[10px] text-white/85 backdrop-blur-xs">
+        <span v-if="!compact" class="rounded bg-black/45 px-1.5 py-0.5 font-mono text-[10px] text-white/85">
           <template v-if="scene">{{ isPortraitFrame ? '竖屏 · ' : '' }}{{ scene.hud }}</template>
           <template v-else>{{ isPortraitFrame ? '竖屏' : '横屏' }}</template>
         </span>
@@ -207,7 +210,7 @@ const refreshLabel = computed(() => {
         v-if="canActivate"
         class="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/0 opacity-0 transition-all duration-150 group-hover/screen:bg-black/28 group-hover/screen:opacity-100"
       >
-        <span class="flex size-11 items-center justify-center rounded-full bg-black/65 text-white shadow-lg ring-1 ring-white/25 backdrop-blur-xs">
+        <span class="flex size-11 items-center justify-center rounded-full bg-black/65 text-white shadow-lg ring-1 ring-white/25">
           <UIcon name="i-lucide-monitor" class="size-5" />
         </span>
       </div>
@@ -224,12 +227,13 @@ const refreshLabel = computed(() => {
           <p class="text-xs font-semibold tracking-wide text-amber-200">
             {{ instance.status === 'creating' ? '正在新建实例' : '正在开机' }}<template v-if="instance.bootProgress > 0"> · {{ instance.bootProgress }}%</template>
           </p>
-          <div class="h-1.5 w-36 overflow-hidden rounded-full bg-white/15">
-            <div
-              class="h-full rounded-full bg-gradient-to-r from-amber-400 to-orange-400 transition-all duration-300"
-              :style="{ width: `${Math.max(8, instance.bootProgress || 0)}%` }"
-            />
-          </div>
+          <UProgress
+            :model-value="instance.bootProgress > 0 ? instance.bootProgress : null"
+            size="sm"
+            color="warning"
+            aria-label="实例启动进度"
+            class="w-36"
+          />
           <p v-if="!compact && instance.bootStep" class="max-w-[230px] truncate text-[10px] text-white/65">
             {{ instance.bootStep }}
           </p>

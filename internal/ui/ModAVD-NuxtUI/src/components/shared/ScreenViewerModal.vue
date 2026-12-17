@@ -136,7 +136,7 @@ function onScreenClick(ev: MouseEvent): void {
     :title="instance ? `${instance.title} · 实时画面` : '实时画面'"
     :description="instance ? `设定 ${targetFps} 帧/秒${actualFps > 0 ? ` · 实际 ${actualFps} 帧/秒` : ''} · 点击画面可直接发送触控` : ''"
     :ui="{
-      overlay: 'fixed inset-0 z-60 bg-black/65 backdrop-blur-xs',
+      overlay: 'fixed inset-0 z-60 bg-black/65',
       content: 'z-[61] sm:max-w-4xl bg-(--ui-bg-elevated) ring-1 ring-(--ui-border-accented) shadow-2xl',
     }"
   >

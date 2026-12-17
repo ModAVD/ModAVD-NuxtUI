@@ -1,7 +1,8 @@
 import { computed, reactive, type ComputedRef } from 'vue'
 import { openExternalURL } from '../utils/windowHost'
+import { instanceProgressPercent, jobProgressPercent } from './progress'
 
-export type DesignVariant = 'v1' | 'v1-glass'
+export type SurfaceMaterial = 'glass' | 'frosted'
 export type ActiveView = 'instances' | 'diagnostics' | 'activity'
 export type ViewMode = 'card' | 'list'
 export type InstanceStatus = 'online' | 'starting' | 'offline' | 'creating' | 'create_failed'
@@ -55,6 +56,7 @@ export interface Instance {
   scene: SceneKey
   sceneHud: string
   status: InstanceStatus
+  stopping?: boolean
   headless: boolean
   diagMode: boolean
   bootProgress: number
@@ -276,6 +278,7 @@ export interface ModAVDState {
   viewMode: ViewMode
   selectedIndex: number | null
   lastCollect: CollectResultInfo | null
+  bugReportSupported: boolean
   managerSettings: ManagerSettings
   instances: Instance[]
   diagnostics: DiagnosticItem[]
@@ -338,7 +341,8 @@ export interface ModAVDStore {
   openRootFolder: () => Promise<void>
   openHomepage: () => Promise<void>
   openCollectFolder: (jobId: string) => Promise<void>
-  collectDiagnostics: (selectedIndexes?: number[]) => Promise<ActionResult>
+  getRecentDiagnosticInstances: () => Promise<number[]>
+  collectDiagnostics: (selectedIndexes: readonly number[], includeBugReport?: boolean) => Promise<ActionResult>
   copyReportConfig: () => Promise<void>
   trimDisk: (inst: Instance) => Promise<void>
   compactDisk: (inst: Instance) => Promise<void>
@@ -425,6 +429,7 @@ interface RawListPayload {
 
 interface RawInfoPayload {
   version?: string
+  bug_report_supported?: boolean
   root?: {
     root?: string
     path?: string
@@ -637,11 +642,7 @@ function mapInstance(
   const status: InstanceStatus = raw.busy === 'starting' ? 'starting' : (raw.status || 'offline')
 
   // #383: Real progress from backend (never hardcoded 45%)
-  const realProgress = typeof raw.boot_progress === 'number' && raw.boot_progress > 0
-    ? raw.boot_progress
-    : (typeof raw.setup_progress === 'number' && raw.setup_progress > 0
-      ? raw.setup_progress
-      : (typeof raw.creation_progress === 'number' && raw.creation_progress > 0 ? raw.creation_progress : 0))
+  const realProgress = instanceProgressPercent(raw.boot_progress, raw.setup_progress, raw.creation_progress)
   const bootStep = raw.setup_step
     ? (SETUP_STEP_LABELS[raw.setup_step] || raw.setup_step)
     : (status === 'creating' ? '正在初始化新实例…' : (status === 'starting' ? '正在启动模拟器…' : ''))
@@ -874,6 +875,7 @@ export function createModAVDStore(): ModAVDStore {
     viewMode: savedViewMode,
     selectedIndex: null,
     lastCollect: null,
+    bugReportSupported: false,
     managerSettings: {
       loaded: false,
       updateSource: 'github',
@@ -930,6 +932,12 @@ export function createModAVDStore(): ModAVDStore {
     try { localStorage.setItem('modavd.viewMode', mode) } catch { /* ignore */ }
   }
 
+  function dropInstanceShot(index: number): void {
+    const tracker = shotTrackers.get(index)
+    if (tracker?.blobUrl) URL.revokeObjectURL(tracker.blobUrl)
+    shotTrackers.delete(index)
+  }
+
   async function pullInstanceShot(inst: Instance): Promise<void> {
     let tr = shotTrackers.get(inst.index)
     if (!tr) {
@@ -946,14 +954,22 @@ export function createModAVDStore(): ModAVDStore {
     try {
       const res = await fetch(`/api/instances/${inst.index}/screenshot`, { credentials: 'same-origin', cache: 'no-store' })
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      // 没有新帧时维持原图与刷新节奏，不把空响应当作图片。
+      if (res.status === 204) {
+        tr.nextAt = Date.now() + (tr.source === 'shm' ? (focused ? 1000 : 2500) : 5000)
+        return
+      }
       const headerSrc = (res.headers.get('X-Shot-Source') || '').toLowerCase()
       tr.source = headerSrc === 'shm' ? 'shm' : (headerSrc === 'adb' ? 'adb' : (inst.shmReady ? 'shm' : 'adb'))
       const blob = await res.blob()
+      const current = state.instances.find((item) => item.index === inst.index)
+      // SSE 会替换实例对象；关机、移除或重新开机后，旧请求不能再更新新的卡片。
+      if (shotTrackers.get(inst.index) !== tr || current?.status !== 'online' || current.stopping) return
       const nextUrl = URL.createObjectURL(blob)
       if (tr.blobUrl) URL.revokeObjectURL(tr.blobUrl)
       tr.blobUrl = nextUrl
-      inst.shotUrl = nextUrl
-      inst.shotSource = tr.source
+      current.shotUrl = nextUrl
+      current.shotSource = tr.source
       tr.failCount = 0
       const interval = tr.source === 'shm' ? (document.hasFocus() ? 1000 : 2500) : 5000
       tr.nextAt = Date.now() + interval
@@ -969,14 +985,10 @@ export function createModAVDStore(): ModAVDStore {
   function tickScreenshots(): void {
     if (!state.liveMode || document.hidden || shotsPaused) return
     for (const inst of state.instances) {
-      if (inst.status === 'online') {
+      if (inst.status === 'online' && !inst.stopping) {
         void pullInstanceShot(inst)
       } else {
-        const tr = shotTrackers.get(inst.index)
-        if (tr?.blobUrl) {
-          URL.revokeObjectURL(tr.blobUrl)
-          tr.blobUrl = ''
-        }
+        dropInstanceShot(inst.index)
         inst.shotUrl = ''
       }
     }
@@ -1033,15 +1045,24 @@ export function createModAVDStore(): ModAVDStore {
     if (payload.build_id !== undefined && payload.build_id !== '') state.buildId = payload.build_id
     if (payload.adb_server_port) state.adbPort = payload.adb_server_port
     const prevMap = new Map(state.instances.map((i) => [i.index, i]))
+    const retainedShots = new Set<number>()
     state.instances = payload.instances.map((raw) => {
       const prev = prevMap.get(raw.index)
-      return mapInstance(
+      const stopping = raw.busy === 'stopping'
+      const keepShot = raw.status === 'online' && raw.busy !== 'starting' && !stopping
+      if (keepShot) retainedShots.add(raw.index)
+      const inst = mapInstance(
         raw,
-        prev?.shotUrl || '',
-        prev?.shotSource || '',
+        keepShot ? (prev?.shotUrl || '') : '',
+        keepShot ? (prev?.shotSource || '') : '',
         proxyMarks.get(raw.index) || null,
       )
+      inst.stopping = stopping
+      return inst
     })
+    for (const index of shotTrackers.keys()) {
+      if (!retainedShots.has(index)) dropInstanceShot(index)
+    }
     const firstWithHostFree = payload.instances.find((i) => (i.data_space?.host_free_bytes ?? 0) > 0)
     if (firstWithHostFree?.data_space?.host_free_bytes) {
       state.hostFreeGb = +(firstWithHostFree.data_space.host_free_bytes / 2 ** 30).toFixed(1)
@@ -1192,9 +1213,7 @@ export function createModAVDStore(): ModAVDStore {
       'ksu-module-install': '导入 KernelSU 模块', 'ksu-module-remove': '移除 KernelSU 模块',
     }
     const inst = state.instances.find((i) => i.index === raw.index)
-    const pct = raw.progress?.total
-      ? Math.round(((raw.progress.done ?? 0) / raw.progress.total) * 100)
-      : (raw.state === 'done' ? 100 : 0)
+    const pct = jobProgressPercent(raw.progress?.done, raw.progress?.total, raw.state === 'done')
     recordCollectResult(raw)
     return {
       id: raw.id,
@@ -1242,6 +1261,7 @@ export function createModAVDStore(): ModAVDStore {
     // Read all real backend endpoints in parallel
     apiJson<RawInfoPayload>('GET', '/api/info').then((info) => {
       if (!info) return
+      state.bugReportSupported = info.bug_report_supported === true
       if (info.version && !state.version) state.version = String(info.version).replace(/^v/, '')
       const rootDir = info.root?.root || info.root?.path
       if (rootDir && !state.root) state.root = rootDir
@@ -1391,8 +1411,11 @@ export function createModAVDStore(): ModAVDStore {
 
   async function togglePower(inst: Instance, force = false): Promise<void> {
     if (state.liveMode) {
+      // Keep the previous object values so an immediately rejected start cannot
+      // strand this card in the optimistic starting state.
+      const previous = { status: inst.status, bootProgress: inst.bootProgress, bootStep: inst.bootStep }
       try {
-        if (inst.status === 'online' || force) {
+        if (inst.status === 'online' || inst.status === 'starting' || force) {
           await apiJson('POST', `/api/instances/${inst.index}/stop`, { force })
           flashNotice(`${inst.title} 已发起${force ? '强制' : ''}关机`)
         } else if (inst.status === 'offline') {
@@ -1403,11 +1426,12 @@ export function createModAVDStore(): ModAVDStore {
           flashNotice(`${inst.title} 正在开机`)
         }
       } catch (e) {
+        if (previous.status === 'offline' && inst.bootStep === '正在拉起模拟器…') Object.assign(inst, previous)
         flashNotice(`操作失败：${errorMessage(e)}`)
       }
       return
     }
-    if (inst.status === 'online' || force) {
+    if (inst.status === 'online' || inst.status === 'starting' || force) {
       inst.status = 'offline'
       inst.pid = 0
       inst.uptimeMin = 0
@@ -1663,16 +1687,29 @@ export function createModAVDStore(): ModAVDStore {
     }
   }
 
-  async function collectDiagnostics(selectedIndexes?: number[]): Promise<ActionResult> {
+  async function getRecentDiagnosticInstances(): Promise<number[]> {
+    if (!state.liveMode) return []
+    const result = await apiJson<{ instances?: number[] }>('GET', '/api/diag/recent-instances').catch(() => null)
+    return Array.isArray(result?.instances) ? result.instances : []
+  }
+
+  async function collectDiagnostics(selectedIndexes: readonly number[], includeBugReport = false): Promise<ActionResult> {
     if (!state.liveMode) {
-      const count = selectedIndexes ? selectedIndexes.length : state.instances.length
-      flashNotice(`演示模式：已模拟收集 ${count} 台实例的问题包`)
+      if (!state.mockMode) return { ok: false, error: '无法连接管理器，未收集问题包' }
+      flashNotice(`演示模式：已模拟收集 ${selectedIndexes.length} 台实例的问题包`)
       return { ok: true }
     }
+    // instances 缺省会收集所有实例；[] 只收集宿主公共信息。不得把明确选择扩大为缺省范围。
+    const body: { instances: readonly number[]; bug_report?: true } = { instances: selectedIndexes }
+    if (includeBugReport) {
+      if (!state.bugReportSupported || !state.instances.some(
+        (inst) => inst.status === 'online' && selectedIndexes.includes(inst.index),
+      )) {
+        return { ok: false, error: '仅能为选中的运行中实例附带完整系统报告' }
+      }
+      body.bug_report = true
+    }
     try {
-      const body = selectedIndexes && selectedIndexes.length > 0 && selectedIndexes.length < state.instances.length
-        ? { instances: selectedIndexes }
-        : {}
       const rawJob = await apiJson<RawJob>('POST', '/api/diag/collect', body)
       upsertRawJob(rawJob)
       flashNotice('已开始收集问题诊断包，可在问题反馈页或活动日志查看进度')
@@ -2080,6 +2117,7 @@ export function createModAVDStore(): ModAVDStore {
     openRootFolder,
     openHomepage,
     openCollectFolder,
+    getRecentDiagnosticInstances,
     collectDiagnostics,
     copyReportConfig,
     trimDisk,

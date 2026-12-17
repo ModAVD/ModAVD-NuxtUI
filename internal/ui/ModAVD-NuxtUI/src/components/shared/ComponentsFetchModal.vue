@@ -127,7 +127,7 @@ async function submit(): Promise<void> {
     title="补全组件"
     description="下载运行模拟器所需的平台工具（ADB）、Android 14 系统镜像及可选服务。"
     :ui="{
-      overlay: 'fixed inset-0 z-60 bg-black/55 backdrop-blur-xs',
+      overlay: 'fixed inset-0 z-60 bg-black/55',
       content: 'z-[61] sm:max-w-2xl bg-(--ui-bg-elevated) ring-1 ring-(--ui-border-accented) shadow-2xl',
     }"
     @update:open="emit('update:open', $event)"
