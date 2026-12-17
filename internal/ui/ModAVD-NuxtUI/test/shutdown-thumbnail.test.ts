@@ -127,6 +127,9 @@ test('客体失联可发送一次强制关机，真正关机中不重复请求�
   const live = { index: 0, title: '客体失联实例', status: 'online', running: true, screencap: { shm_ready: true } }
   const stopJob = { id: 'test-stop', index: 0, kind: 'stop', state: 'running' }
   const stopPosts: unknown[] = []
+  let releaseJobs!: () => void
+  const holdJobs = new Promise<void>((resolve) => { releaseJobs = resolve })
+  t.after(() => releaseJobs())
   let screenshotRequests = 0
   await page.route('**/api/**', async (route) => {
     const pathname = new URL(route.request().url()).pathname
@@ -134,6 +137,11 @@ test('客体失联可发送一次强制关机，真正关机中不重复请求�
       assert.equal(route.request().method(), 'POST')
       stopPosts.push(route.request().postDataJSON())
       await route.fulfill({ status: 202, json: stopJob })
+      return
+    }
+    if (pathname === '/api/jobs') {
+      await holdJobs
+      await route.fulfill({ json: [{ id: 'old-job', index: 0, kind: 'start', state: 'done', progress: { message: '初始历史快照' } }] })
       return
     }
     if (pathname === '/api/instances/0/screenshot') {
@@ -152,7 +160,8 @@ test('客体失联可发送一次强制关机，真正关机中不重复请求�
     { topic, payload },
   )
   const emitInstance = (closingItself: boolean) => emitEvent('instances', {
-    instances: [{ ...live, busy: 'stopping', ...(closingItself ? { closing_itself: true } : {}) }],
+    // Go reports a running guest that is no longer responding as starting + stopping.
+    instances: [{ ...live, busy: 'stopping', ...(closingItself ? { status: 'starting', closing_itself: true } : {}) }],
   })
 
   await page.goto(`${baseUrl}?material=frosted`)
@@ -171,7 +180,9 @@ test('客体失联可发送一次强制关机，真正关机中不重复请求�
   assert.equal(screenshotRequests, pausedCount, '客体失联时已打开的实时画面不得继续请求')
   await viewer.getByRole('button', { name: '关闭', exact: true }).last().click()
   await viewer.waitFor({ state: 'hidden' })
-  await card.getByText('正在关机…', { exact: true }).waitFor()
+  await card.getByText('等待实例退出…', { exact: true }).waitFor()
+  await card.getByText('等待退出', { exact: true }).waitFor()
+  assert.equal(await card.getByText(/^开机中/).count(), 0)
   assert.equal(await card.getByRole('img', { name: live.title }).count(), 0)
 
   const force = page.getByRole('menuitem', { name: /^强制关机/ })
@@ -195,6 +206,13 @@ test('客体失联可发送一次强制关机，真正关机中不重复请求�
 
   await openMenu()
   assert.equal(await force.isDisabled(), true, 'POST 已受理而服务器状态未刷新时不可重发')
+  await page.keyboard.press('Escape')
+  releaseJobs()
+  await page.getByRole('button', { name: /^活动日志/ }).click()
+  await page.getByText('初始历史快照', { exact: true }).waitFor()
+  await page.getByRole('button', { name: '实例工作台', exact: true }).click()
+  await openMenu()
+  assert.equal(await force.isDisabled(), true, '先发后到的历史快照不可解除已受理任务的关机去重')
   await emitInstance(false)
   await emitEvent('job', { ...stopJob, state: 'done' })
   await openMenu()

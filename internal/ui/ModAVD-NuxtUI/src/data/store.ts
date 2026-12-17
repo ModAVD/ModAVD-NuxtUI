@@ -1294,7 +1294,13 @@ export function createModAVDStore(): ModAVDStore {
     apiJson<RawComponentsPayload>('GET', '/api/components').then(applyComponents).catch(() => { state.componentsLoaded = true })
     apiJson<RawJob[] | { jobs?: RawJob[] }>('GET', '/api/jobs').then((res) => {
       const list = Array.isArray(res) ? res : (res?.jobs || [])
-      state.jobs = list.map(mapJob)
+      // The initial snapshot can arrive after SSE updates or accepted POST jobs.
+      const known = new Set(state.jobs.map(({ id }) => id))
+      for (const raw of list) {
+        if (!raw.id || known.has(raw.id)) continue
+        state.jobs.push(mapJob(raw))
+        known.add(raw.id)
+      }
     }).catch(() => {})
     apiJson<RawUpdatePayload>('GET', '/api/update').then(applyUpdate).catch(() => { state.managerSettings.loaded = true })
     apiJson<RawLocalePayload>('GET', '/api/locale').then((loc) => {
@@ -1388,8 +1394,8 @@ export function createModAVDStore(): ModAVDStore {
 
   const stats = computed<ModAVDStats>(() => {
     const total = state.instances.length
-    const online = state.instances.filter((i) => i.status === 'online').length
-    const starting = state.instances.filter((i) => i.status === 'starting' || i.status === 'creating').length
+    const online = state.instances.filter((i) => !i.stopping && i.status === 'online').length
+    const starting = state.instances.filter((i) => !i.stopping && (i.status === 'starting' || i.status === 'creating')).length
     const activeMemGb = Math.round(
       state.instances
         .filter((i) => i.status !== 'offline' && i.status !== 'create_failed')
@@ -1421,9 +1427,9 @@ export function createModAVDStore(): ModAVDStore {
   const filteredInstances = computed<Instance[]>(() => {
     const q = state.searchQuery.trim().toLowerCase()
     return state.instances.filter((inst) => {
-      if (state.statusFilter === 'online' && inst.status !== 'online') return false
-      if (state.statusFilter === 'busy' && inst.status !== 'starting' && inst.status !== 'creating') return false
-      if (state.statusFilter === 'offline' && inst.status !== 'offline') return false
+      if (state.statusFilter === 'online' && (inst.stopping || inst.status !== 'online')) return false
+      if (state.statusFilter === 'busy' && !inst.stopping && inst.status !== 'starting' && inst.status !== 'creating') return false
+      if (state.statusFilter === 'offline' && (inst.stopping || inst.status !== 'offline')) return false
       if (!q) return true
       return (
         inst.title.toLowerCase().includes(q)

@@ -84,7 +84,7 @@ const refreshLabel = computed(() => {
     @keydown.space.prevent="onSurfaceClick"
   >
     <div v-if="instance.stopping" class="flex h-full items-center justify-center bg-zinc-950 text-xs text-white/70">
-      正在关机…
+      {{ instance.closingItself ? '等待实例退出…' : '正在关机…' }}
     </div>
 
     <!-- Online: Live real screenshot from Go backend, or stylized SVG ONLY in mock mode -->

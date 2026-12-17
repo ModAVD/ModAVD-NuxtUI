@@ -537,7 +537,7 @@ function menuItems(inst: Instance): DropdownMenuItem[][] {
         <div v-else class="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
           <template v-for="inst in filteredInstances" :key="inst.index">
             <div
-              v-if="inst.status === 'starting' || inst.status === 'creating'"
+              v-if="!inst.stopping && (inst.status === 'starting' || inst.status === 'creating')"
               class="workspace-panel workspace-card overflow-hidden rounded-xl border border-amber-500/35 bg-(--ui-bg-elevated)"
             >
               <article class="relative z-10 flex h-full flex-col">
