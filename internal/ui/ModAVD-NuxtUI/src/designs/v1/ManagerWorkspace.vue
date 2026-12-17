@@ -220,7 +220,7 @@ function menuItems(inst: Instance): DropdownMenuItem[][] {
 
 <template>
   <div
-    class="min-h-[calc(100vh-5.5rem)] pb-8 text-(--ui-text)"
+    class="pb-6 text-(--ui-text)"
   >
     <main class="mx-auto max-w-7xl space-y-4 px-4 pt-4 sm:px-6">
       <!-- #381: Blocking environment check banner on main page -->
@@ -280,11 +280,12 @@ function menuItems(inst: Instance): DropdownMenuItem[][] {
 
           <div class="flex flex-wrap items-center gap-2">
             <!-- Status Filter -->
-            <div class="inline-flex rounded-xl border border-(--ui-border) bg-(--ui-bg-elevated) p-0.5" role="group" aria-label="运行状态筛选">
+            <div class="workspace-segmented" role="group" aria-label="运行状态筛选">
               <UButton
                 size="xs"
                 :color="state.statusFilter === 'all' ? 'primary' : 'neutral'"
                 :variant="state.statusFilter === 'all' ? 'soft' : 'ghost'"
+                class="workspace-segment"
                 label="全部"
                 :aria-pressed="state.statusFilter === 'all'"
                 @click="state.statusFilter = 'all'"
@@ -293,6 +294,7 @@ function menuItems(inst: Instance): DropdownMenuItem[][] {
                 size="xs"
                 :color="state.statusFilter === 'online' ? 'primary' : 'neutral'"
                 :variant="state.statusFilter === 'online' ? 'soft' : 'ghost'"
+                class="workspace-segment"
                 label="运行中"
                 :aria-pressed="state.statusFilter === 'online'"
                 @click="state.statusFilter = 'online'"
@@ -301,6 +303,7 @@ function menuItems(inst: Instance): DropdownMenuItem[][] {
                 size="xs"
                 :color="state.statusFilter === 'offline' ? 'primary' : 'neutral'"
                 :variant="state.statusFilter === 'offline' ? 'soft' : 'ghost'"
+                class="workspace-segment"
                 label="已关机"
                 :aria-pressed="state.statusFilter === 'offline'"
                 @click="state.statusFilter = 'offline'"
@@ -308,12 +311,13 @@ function menuItems(inst: Instance): DropdownMenuItem[][] {
             </div>
 
             <!-- #376 #377: Card / List View Switcher -->
-            <div class="inline-flex rounded-xl border border-(--ui-border) bg-(--ui-bg-elevated) p-0.5" role="group" aria-label="视图切换">
+            <div class="workspace-segmented" role="group" aria-label="视图切换">
               <UButton
                 size="xs"
                 :color="state.viewMode === 'card' ? 'primary' : 'neutral'"
                 :variant="state.viewMode === 'card' ? 'soft' : 'ghost'"
                 icon="i-lucide-layout-grid"
+                class="workspace-segment"
                 label="卡片"
                 :aria-pressed="state.viewMode === 'card'"
                 @click="setViewMode('card')"
@@ -323,6 +327,7 @@ function menuItems(inst: Instance): DropdownMenuItem[][] {
                 :color="state.viewMode === 'list' ? 'primary' : 'neutral'"
                 :variant="state.viewMode === 'list' ? 'soft' : 'ghost'"
                 icon="i-lucide-list"
+                class="workspace-segment"
                 label="列表"
                 :aria-pressed="state.viewMode === 'list'"
                 @click="setViewMode('list')"

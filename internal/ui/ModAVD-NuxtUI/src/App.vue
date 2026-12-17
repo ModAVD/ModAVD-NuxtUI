@@ -63,6 +63,7 @@ const viewerOpen = ref<boolean>(false)
 const viewerTarget = ref<Instance | null>(null)
 
 const store = createModAVDStore()
+const workspaceScroll = ref<HTMLElement | null>(null)
 const settingsIndex = ref<number | null>(null)
 const settingsTarget = computed(() => store.state.instances.find((inst) => inst.index === settingsIndex.value) ?? null)
 watch(settingsTarget, (inst) => {
@@ -111,7 +112,7 @@ onMounted(async () => {
 function navigate(view: ActiveView): void {
   if (activeView.value === view) return
   activeView.value = view
-  window.scrollTo(0, 0)
+  workspaceScroll.value?.scrollTo(0, 0)
 }
 
 function openSettings(inst: Instance): void {
@@ -162,28 +163,32 @@ function openViewer(inst: Instance): void {
       <div class="fixed right-0 bottom-0 z-50 size-2.5 cursor-se-resize" @mousedown="startWindowResize('bottom-right', $event)" />
     </template>
 
-    <WorkspaceHeader
-      :store="store"
-      :active-view="activeView"
-      :is-dark="isDark"
-      :material="material"
-      @navigate="navigate"
-      @open-settings="managerSettingsOpen = true"
-      @toggle-theme="isDark = !isDark"
-    />
+    <div class="workspace-shell">
+      <WorkspaceHeader
+        :store="store"
+        :active-view="activeView"
+        :is-dark="isDark"
+        :material="material"
+        @navigate="navigate"
+        @open-settings="managerSettingsOpen = true"
+        @toggle-theme="isDark = !isDark"
+      />
 
-    <ManagerWorkspace
-      :store="store"
-      :active-view="activeView"
-      @update:active-view="navigate"
-      @open-create="createOpen = true"
-      @open-settings="openSettings"
-      @open-components-fetch="openComponentsFetch"
-      @open-collect="openCollect"
-      @open-feature="openFeatureModal"
-      @open-ksu-modules="openKsuModules"
-      @open-viewer="openViewer"
-    />
+      <div ref="workspaceScroll" class="workspace-scroll" tabindex="0" role="region" aria-label="工作区内容">
+        <ManagerWorkspace
+          :store="store"
+          :active-view="activeView"
+          @update:active-view="navigate"
+          @open-create="createOpen = true"
+          @open-settings="openSettings"
+          @open-components-fetch="openComponentsFetch"
+          @open-collect="openCollect"
+          @open-feature="openFeatureModal"
+          @open-ksu-modules="openKsuModules"
+          @open-viewer="openViewer"
+        />
+      </div>
+    </div>
     <!-- Shared Opaque Interactive Modals -->
     <CreateInstanceModal v-model:open="createOpen" :store="store" />
     <InstanceSettingsModal

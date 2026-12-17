@@ -224,7 +224,7 @@ const refreshLabel = computed(() => {
           <div class="flex size-10 items-center justify-center rounded-xl bg-amber-400/15 text-amber-300 ring-1 ring-amber-400/35">
             <UIcon name="i-lucide-rocket" class="size-5" />
           </div>
-          <p class="text-xs font-semibold tracking-wide text-amber-200">
+          <p class="text-xs font-semibold tracking-wide tabular-nums text-amber-200">
             {{ instance.status === 'creating' ? '正在新建实例' : '正在开机' }}<template v-if="instance.bootProgress > 0"> · {{ instance.bootProgress }}%</template>
           </p>
           <UProgress
