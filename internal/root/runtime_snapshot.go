@@ -17,11 +17,37 @@ type RuntimeConfig struct {
 	ScriptAdbServerPort int    `json:"script_adb_server_port"`
 }
 
+// Preserve an in-process core binding when freezing the SDK and ports.
+func (r *Root) withRuntimeMetadata(o *jsonord.Obj) *Root {
+	frozen := *r
+	frozen.runtime = o
+	return &frozen
+}
+
 func (r *Root) runtimeMetadata() *jsonord.Obj {
 	if r.runtime != nil {
 		return r.runtime
 	}
 	return r.MetadataLoose().Obj()
+}
+
+// LaunchRuntime captures the effective SDK and ports together. A normal
+// launch keeps the defaults that RuntimeSDK and Ports use for legacy data.
+func (r *Root) LaunchRuntime() (*Root, error) {
+	return r.resolveRuntime(r.runtimeMetadata())
+}
+
+// PreviewLaunchRuntime applies the same legacy defaults as LaunchRuntime,
+// but must not guess an SDK from an unreadable file before a keymap write.
+func (r *Root) PreviewLaunchRuntime() (*Root, error) {
+	if r.runtime != nil {
+		return r, nil
+	}
+	v, err := r.ReadMetadata()
+	if err != nil {
+		return nil, err
+	}
+	return r.resolveRuntime(v.Obj())
 }
 
 // SnapshotRuntime resolves all routing keys from one strict read. A running helper retains its already-validated
@@ -34,7 +60,6 @@ func (r *Root) SnapshotRuntime() (*Root, error) {
 	if err != nil {
 		return nil, err
 	}
-	o := jsonord.NewObject().Obj()
 	for _, key := range []string{"adbServerPort", "scriptAdbServerPort"} {
 		if v.Obj().Has(key) {
 			if _, ok := metadataPort(v.Obj(), key); !ok {
@@ -47,12 +72,12 @@ func (r *Root) SnapshotRuntime() (*Root, error) {
 			return nil, fmt.Errorf("无法确认运行 SDK 路径")
 		}
 	}
-	for _, key := range []string{"sdkRoot", MetadataPortBase, "adbServerPort", "scriptAdbServerPort"} {
-		if v.Obj().Has(key) {
-			o.Set(key, v.Obj().Get(key))
-		}
-	}
-	frozen := &Root{Dir: r.Dir, runtime: o}
+	return r.resolveRuntime(v.Obj())
+}
+
+// Keep only resolved routing values in the snapshot passed to callers.
+func (r *Root) resolveRuntime(metadata *jsonord.Obj) (*Root, error) {
+	frozen := r.withRuntimeMetadata(metadata)
 	if err := frozen.CheckAdbPorts(); err != nil {
 		return nil, err
 	}
@@ -63,6 +88,9 @@ func (r *Root) SnapshotRuntime() (*Root, error) {
 // WithRuntime validates a transported snapshot with the same isolation rules as ordinary private adb use.
 // It deliberately permits legacy port plans for existing instances; CheckPorts still guards new launches.
 func (r *Root) WithRuntime(c RuntimeConfig) (*Root, error) {
+	if c.SDKRoot != "" && r.WorkspaceID() != "" {
+		return nil, fmt.Errorf("workspace_sdk_override")
+	}
 	if c.SDKRoot != "" && !filepath.IsAbs(c.SDKRoot) {
 		return nil, fmt.Errorf("运行 SDK 路径必须是绝对路径")
 	}
@@ -79,7 +107,7 @@ func (r *Root) WithRuntime(c RuntimeConfig) (*Root, error) {
 	if c.AdbServerPort == c.ScriptAdbServerPort {
 		return nil, fmt.Errorf("运行快照的两个 adb server 端口不能相同")
 	}
-	frozen := &Root{Dir: r.Dir, runtime: o}
+	frozen := r.withRuntimeMetadata(o)
 	if err := frozen.CheckAdbPorts(); err != nil {
 		return nil, err
 	}

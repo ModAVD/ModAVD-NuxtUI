@@ -31,6 +31,23 @@ $want = (Select-String -LiteralPath (Join-Path $src 'go.mod') -Pattern '^toolcha
 if (-not $want) { throw 'go.mod has no toolchain line' }
 
 $saved = @{}
+$downloadSaved = @{
+    GOPROXY = [Environment]::GetEnvironmentVariable('GOPROXY')
+    GOSUMDB = [Environment]::GetEnvironmentVariable('GOSUMDB')
+}
+$env:GOPROXY = 'https://proxy.golang.org,direct'
+$env:GOSUMDB = 'sum.golang.org'
+Push-Location $src
+try {
+    # Resolve and verify modules while the network is available. The reproducible build below is offline.
+    & $Go mod download
+    if ($LASTEXITCODE) { throw "go mod download failed ($LASTEXITCODE)" }
+    & $Go mod verify
+    if ($LASTEXITCODE) { throw "go mod verify failed ($LASTEXITCODE)" }
+} finally {
+    Pop-Location
+    foreach ($k in $downloadSaved.Keys) { [Environment]::SetEnvironmentVariable($k, $downloadSaved[$k]) }
+}
 $envs = [ordered]@{
     GOTOOLCHAIN = 'local'; GOENV = 'off'; GOFLAGS = ''; GOWORK = 'off'; GOPROXY = 'off'; CGO_ENABLED = '0'
     GOOS = 'windows'; GOARCH = 'amd64'; GOAMD64 = 'v1'
@@ -41,6 +58,15 @@ try {
     if ($have -ne $want) { throw "Go version $have does not match go.mod toolchain $want ($Go)" }
     Push-Location $src
     try {
+        # The one module dependency (go-toml, pinned in go.mod and go.sum) into the module cache with the caller's
+        # GOPROXY (Go's default when unset); no network when it is there already. Everything after runs with GOPROXY=off.
+        $env:GOPROXY = if ($saved['GOPROXY']) { $saved['GOPROXY'] } else { 'https://proxy.golang.org,direct' }
+        try {
+            & $Go mod download
+            if ($LASTEXITCODE) { throw "go mod download failed ($LASTEXITCODE)" }
+        } finally {
+            $env:GOPROXY = 'off'
+        }
         # A modavd-proxyd.gz from a build before the daemon went in uncompressed would be embedded too.
         Remove-Item -LiteralPath (Join-Path $src 'internal\guest\proxyd\modavd-proxyd.gz') -Force -ErrorAction SilentlyContinue
         if ($Test) {

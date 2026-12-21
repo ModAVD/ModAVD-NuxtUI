@@ -42,12 +42,23 @@ func TestSettingApply(t *testing.T) {
 	if err != nil || off.Active() || off.Server != s.Server || len(off.Apps) != 1 {
 		t.Fatalf("off: %+v %v", off, err)
 	}
+	// Explicitly clearing the saved address is different from omitting it.
+	cleared, _, err := off.Apply(Change{Server: ptr("")}, nil)
+	if err != nil || cleared.Enabled || cleared.Server != "" || !slices.Equal(cleared.Apps, off.Apps) {
+		t.Fatalf("clear: %+v %v", cleared, err)
+	}
+	again, _, err := cleared.Apply(Change{Enabled: ptr(true)}, auto)
+	if err != nil || !again.Active() || again.Server != "socks5://10.0.2.2:7897" {
+		t.Fatalf("on after clear: %+v %v", again, err)
+	}
 	// errors leave the setting as it was
 	for name, c := range map[string]Change{
-		"bad package": {Add: []string{"nope"}},
-		"bad server":  {Server: ptr("10.0.2.2:7890")},
-		"name server": {Server: ptr("socks5://proxy.lan:1080")},
-		"auto failed": {Server: ptr("auto")},
+		"empty while on": {Server: ptr("")},
+		"blank server":   {Server: ptr("  "), Enabled: ptr(false)},
+		"bad package":    {Add: []string{"nope"}},
+		"bad server":     {Server: ptr("10.0.2.2:7890")},
+		"name server":    {Server: ptr("socks5://proxy.lan:1080")},
+		"auto failed":    {Server: ptr("auto")},
 	} {
 		failing := func() (string, string, error) { return "", "", errors.New("没有") }
 		if got, _, err := s.Apply(c, failing); err == nil || !reflect.DeepEqual(got, s) {
@@ -83,17 +94,17 @@ func TestProbe(t *testing.T) {
 		{testproxy.ModeHTTP, "http", "unsupported"},
 	} {
 		p := startProxy(t, c.mode, "", "", func(netip.AddrPort) netip.AddrPort { return resolverAddr })
-		r, err := Probe(context.Background(), p.Addr(), true, netip.MustParseAddrPort("1.1.1.1:53"))
+		r, err := Probe(context.Background(), Server{Addr: p.Addr()}, true, netip.MustParseAddrPort("1.1.1.1:53"))
 		if err != nil || r.Kind != c.kind || r.UDP != c.udp {
 			t.Errorf("%s: %+v %v", c.mode, r, err)
 		}
 	}
-	if _, err := Probe(context.Background(), deadServer(t).Addr, false, netip.AddrPort{}); err == nil ||
+	if _, err := Probe(context.Background(), deadServer(t), false, netip.AddrPort{}); err == nil ||
 		!strings.Contains(err.Error(), "连不上") {
 		t.Errorf("nobody there: %v", err)
 	}
 	s := oneShot(t, "SSH-2.0-x\r\n")
-	if _, err := Probe(context.Background(), s.Addr, false, netip.AddrPort{}); err == nil {
+	if _, err := Probe(context.Background(), s, false, netip.AddrPort{}); err == nil {
 		t.Error("not a proxy taken for one")
 	}
 }

@@ -57,7 +57,7 @@ let seq = 0;
 const focusables = (root) => [...root.querySelectorAll(FOCUSABLE)].filter((n) => !n.disabled && n.tabIndex !== -1
   && n.getClientRects().length && !(n.type === 'radio' && !n.checked));
 
-// o: {title, sub, desc, body, foot | actions: {left, ok}, cls, lead, tools, form, onSubmit, light, focus, alert}
+// o: {title, sub, desc, body, foot | actions: {left, ok}, cls, lead, tools, form, onSubmit, light, focus, alert, beforeClose}
 // desc: id of the element that describes the dialog (default: the sub line). tools: extra controls in the header row.
 // Returns {el, form, titleEl, subEl, busy, onClose: [], close()}.
 export function openDialog(o) {
@@ -79,8 +79,23 @@ export function openDialog(o) {
 
   const opener = document.activeElement;
   const ctl = { el, form, titleEl, subEl, busy: false, onClose: [], isTop: () => stack.at(-1) === ctl, close };
-  el.addEventListener('cancel', (e) => { e.preventDefault(); if (!ctl.busy) close(); });
+  let checking = false;
+  el.addEventListener('cancel', (e) => {
+    if (!e.cancelable) return;
+    e.preventDefault();
+    if (!ctl.busy) close();
+  });
+  el.addEventListener('close', () => {
+    if (ctl.closed) return;
+    pop();
+    remove();
+  });
   el.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && !e.defaultPrevented) {
+      e.preventDefault();
+      if (!ctl.busy) close();
+      return;
+    }
     if (e.key !== 'Tab') return;
     const list = focusables(el);
     const first = list[0];
@@ -109,21 +124,35 @@ export function openDialog(o) {
   }
   f.focus({ preventScroll: true });
 
-  function close() {
-    if (ctl.closed) return;
+  function pop() {
     ctl.closed = true;
     for (const fn of ctl.onClose) {
       try { fn(); } catch (err) { console.error(err); }
     }
     stack.splice(stack.indexOf(ctl), 1);
     placeHost();
+  }
+
+  function remove() {
+    el.remove();
+    const top = stack.at(-1)?.el;
+    const target = opener?.isConnected && (!top || top.contains(opener)) ? opener : top;
+    target?.focus({ preventScroll: true });
+  }
+
+  async function close() {
+    if (ctl.closed || checking) return;
+    if (o.beforeClose) {
+      checking = true;
+      try {
+        if (!await o.beforeClose() || ctl.closed) return;
+      } finally { checking = false; }
+    }
+    pop();
     el.classList.add('closing');
     later(() => {
       el.close();
-      el.remove();
-      const top = stack.at(-1)?.el;
-      const target = opener?.isConnected && (!top || top.contains(opener)) ? opener : top;
-      target?.focus({ preventScroll: true });
+      remove();
     }, 140);
   }
   return ctl;
@@ -155,7 +184,7 @@ export function openMenu(anchor, items) {
       continue;
     }
     const b = btn('menu-item' + (it.danger ? ' danger' : ''), [it.icon && icon(it.icon), h('span', { text: it.label }), it.hint && h('span', { class: 'menu-hint', text: it.hint })],
-      () => { if (!it.disabled) { closeMenu(true); it.run(); } }, { role: 'menuitem', tabindex: '-1', 'aria-disabled': it.disabled && 'true', title: it.title });
+      () => { if (!it.disabled) { closeMenu(true); it.run(); } }, { role: 'menuitem', 'data-action': it.action, tabindex: '-1', 'aria-disabled': it.disabled && 'true', title: it.title });
     el.append(b);
     btns.push(b);
   }
@@ -209,4 +238,26 @@ export async function copyText(t) {
     ta.remove();
     return ok;
   }
+}
+
+// A row of icon radios (roving tabindex, arrow keys move and pick). apply(v) returns the value it settled on.
+export function radioRow(el, apply) {
+  const btns = [...el.children];
+  const set = (v, remember) => {
+    v = apply(v, remember);
+    for (const b of btns) {
+      b.setAttribute('aria-checked', b.dataset.v === v);
+      b.tabIndex = b.dataset.v === v ? 0 : -1;
+    }
+  };
+  for (const b of btns) b.addEventListener('click', () => set(b.dataset.v, true));
+  el.addEventListener('keydown', (e) => {
+    const d = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[e.key];
+    if (!d) return;
+    e.preventDefault();
+    const next = btns[(btns.findIndex((b) => b.tabIndex === 0) + d + btns.length) % btns.length];
+    set(next.dataset.v, true);
+    next.focus();
+  });
+  return set;
 }

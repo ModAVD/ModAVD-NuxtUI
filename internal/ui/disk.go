@@ -4,46 +4,24 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+
+	"modavd/internal/emu"
 )
 
-// The data-disk reclaim of an instance (emu disk.go, `modavd disk`) as jobs. emu checks the instance state itself
-// (trim wants it booted, compact wants it shut down, info works either way) and answers with its own errors, so the
-// handlers only start the job; the page greys the menu items by status but the server does not repeat the rule.
-
-// handleDiskInfo is POST /api/instances/{i}/disk-info: the sizes of the data disk (logical, on the host, allocated,
-// reclaimable). Read-only, so it is allowed while the instance runs; the last two are then left out (needs_shutdown).
+// handleDiskInfo is GET /api/instances/{i}/disk: the data disk's sizes and sparse attribute, read once when the
+// instance page asks for the details (the list poll never runs it). It is DiskDetails, not the CLI's full check: no
+// start lock and no qemu-img, so it cannot hold up a boot.
 func (s *server) handleDiskInfo(w http.ResponseWriter, r *http.Request) {
 	i, ok := pathIndex(w, r)
-	if !ok || !decode(w, r, &struct{}{}) {
+	if !ok {
 		return
 	}
-	s.respondJob(w)(s.startJob(kindDiskInfo, i, func(ctx context.Context, j *job, b backend) (any, error) {
-		s.setProgress(j, jobProgress{Step: "disk_info", Message: fmt.Sprintf("实例 %d 正在查看磁盘占用", i)})
-		res, err := b.DiskInfo(ctx, i)
-		if err != nil {
-			return nil, err
-		}
-		s.setProgress(j, jobProgress{Step: "done", Message: fmt.Sprintf("实例 %d 的磁盘占用已查看", i), Done: progressTotal, Total: progressTotal})
-		return res, nil
-	}))
-}
-
-// handleDiskTrim is POST /api/instances/{i}/disk-trim: asks the booted guest to hand the space of deleted files back
-// to the emulator (the file on the PC shrinks only after a compact).
-func (s *server) handleDiskTrim(w http.ResponseWriter, r *http.Request) {
-	i, ok := pathIndex(w, r)
-	if !ok || !decode(w, r, &struct{}{}) {
+	res, err := s.mgr.DiskDetails(r.Context(), i)
+	if err != nil {
+		writeError(w, err)
 		return
 	}
-	s.respondJob(w)(s.startJob(kindDiskTrim, i, func(ctx context.Context, j *job, b backend) (any, error) {
-		s.setProgress(j, jobProgress{Step: "disk_trim", Message: fmt.Sprintf("实例 %d 正在触发磁盘回收", i)})
-		res, err := b.DiskTrim(ctx, i)
-		if err != nil {
-			return nil, err
-		}
-		s.setProgress(j, jobProgress{Step: "done", Message: fmt.Sprintf("实例 %d 已触发磁盘回收", i), Done: progressTotal, Total: progressTotal})
-		return res, nil
-	}))
+	writeJSON(w, http.StatusOK, res)
 }
 
 // handleDiskCompact is POST /api/instances/{i}/disk-compact: rewrites the shut-down instance's data disk file without
@@ -64,6 +42,48 @@ func (s *server) handleDiskCompact(w http.ResponseWriter, r *http.Request) {
 			message = fmt.Sprintf("实例 %d 可回收空间不足 %s，已跳过重写", i, humanBytes(res.ReclaimThresholdBytes))
 		} else if res.AfterOnDiskBytes > res.BeforeOnDiskBytes {
 			message = fmt.Sprintf("实例 %d 已整理磁盘，占用增加 %s", i, humanBytes(res.AfterOnDiskBytes-res.BeforeOnDiskBytes))
+		}
+		s.setProgress(j, jobProgress{Step: "done", Message: message, Done: progressTotal, Total: progressTotal})
+		return res, nil
+	}))
+}
+
+// handleDiskReclaim is POST /api/instances/{i}/disk-reclaim: the whole manual reclaim
+// (boot if off, trim, wait for vold, shut down, compact, bring a running instance back).
+// yes lets it shut a running instance down. Long steps can be canceled through the job.
+func (s *server) handleDiskReclaim(w http.ResponseWriter, r *http.Request) {
+	i, ok := pathIndex(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		Yes bool `json:"yes"`
+	}
+	if !decode(w, r, &req) {
+		return
+	}
+	s.respondJob(w)(s.startJob(kindDiskReclaim, i, func(ctx context.Context, j *job, b backend) (any, error) {
+		s.setProgress(j, jobProgress{Step: "reclaim", Total: progressTotal, Message: fmt.Sprintf("实例 %d 正在回收并整理磁盘", i)})
+		res, err := b.DiskReclaim(ctx, i, emu.DiskReclaimOptions{Yes: req.Yes, Progress: s.progressFn(j)})
+		if err != nil {
+			return res, err
+		}
+		message := fmt.Sprintf("实例 %d 回收并整理完成", i)
+		if res.ReclaimSkipped {
+			message = fmt.Sprintf("实例 %d 没回收，只整理了磁盘", i)
+		}
+		if c := res.Compact; c != nil {
+			switch {
+			case c.Skipped:
+				message += fmt.Sprintf("，可回收空间不足 %s，已跳过重写", humanBytes(c.ReclaimThresholdBytes))
+			case c.AfterOnDiskBytes > c.BeforeOnDiskBytes:
+				message += fmt.Sprintf("，占用增加 %s", humanBytes(c.AfterOnDiskBytes-c.BeforeOnDiskBytes))
+			default:
+				message += fmt.Sprintf("，释放 %s", humanBytes(c.FreedBytes))
+			}
+		}
+		if res.TrimTimedOut || res.TrimMessage != "" {
+			message += "（回收没确认完成）"
 		}
 		s.setProgress(j, jobProgress{Step: "done", Message: message, Done: progressTotal, Total: progressTotal})
 		return res, nil

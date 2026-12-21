@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -16,38 +17,48 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"modavd/internal/download"
 	"modavd/internal/errs"
 	"modavd/internal/hostproxy"
 	"modavd/internal/jsonord"
+	"modavd/internal/logx"
 	"modavd/internal/root"
 )
 
 const (
-	githubAPI    = "https://api.github.com/repos/ModAVD/ModAVD/releases/latest"
-	mirrorAPI    = "https://mirrorchyan.com/api/resources"
-	mirrorRID    = "ModAVD"
-	apiTimeout   = 15 * time.Second
-	maxAPIBytes  = 4 << 20
-	userAgentApp = "ModAVDManager"
+	githubReleases = "https://api.github.com/repos/ModAVD/ModAVD/releases"
+	githubAPI      = githubReleases + "/latest"
+	mirrorAPI      = "https://mirrorchyan.com/api/resources"
+	mirrorRID      = "ModAVD"
+	apiTimeout     = 15 * time.Second
+	maxAPIBytes    = 4 << 20
+	userAgentApp   = "ModAVDManager"
 )
+
+var errGitHubToken = errs.New(errs.UpdateUnavailable, "GitHub token 无效或已过期").
+	WithAdvice("到设置里替换或清除 GitHub token")
 
 // release is a version to install and the package to download for it.
 type release struct {
-	source      string // SourceGitHub / SourceMirrorChyan
-	tag         string // GitHub tag_name or MirrorChyan version_name
-	version     Version
-	minAutoMAS  string
-	assetName   string
-	url         string // "" when MirrorChyan gave none (no CDK)
-	size        int64
-	sha256      string // lower hex, "" when unknown
-	topDir      string // legacy GitHub packages only
-	incremental bool
-	base        Version // incremental only
-	pageURL     string
+	source        string // SourceGitHub / SourceMirrorChyan
+	tag           string // GitHub tag_name or MirrorChyan version_name
+	version       Version
+	minAutoMAS    string
+	minUpdater    string // the machine line's min_updater, "" when none or malformed
+	nextOnly      bool   // the machine line says the package carries only the Next engine
+	assetName     string
+	url           string // "" when MirrorChyan gave none (no CDK)
+	size          int64
+	sha256        string // lower hex, "" when unknown
+	topDir        string // legacy GitHub packages only
+	incremental   bool
+	base          Version // incremental only
+	pageURL       string
+	githubAssetID int64
+	githubToken   string
 }
 
 // target is the release as state.json's "target" (the MirrorChyan URL, which is good for one download, is never
@@ -78,6 +89,12 @@ func (r *release) target() *jsonord.Obj {
 	t.Set("tag", jsonord.NewString(r.tag))
 	t.Set("version", jsonord.NewString(r.version.String()))
 	t.Set("asset", objVal(asset))
+	if r.nextOnly {
+		t.Set("nextOnly", jsonord.NewBool(true))
+	}
+	if r.minUpdater != "" {
+		t.Set("minUpdater", jsonord.NewString(r.minUpdater))
+	}
 	return t
 }
 
@@ -95,6 +112,42 @@ func (u *Updater) client() *http.Client {
 
 // ---- GitHub
 
+// GitHub's downloads can redirect to a CDN. Add the token only to the exact API request; the HTTP client never
+// sees the Authorization header on the request that it uses as the basis for redirects.
+type githubTransport struct {
+	base                    http.RoundTripper
+	endpoint, token, accept string
+	rejected                *atomic.Bool
+}
+
+func (t githubTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.URL.String() != t.endpoint {
+		return t.base.RoundTrip(req)
+	}
+	req = req.Clone(req.Context())
+	req.Header.Set("Authorization", "Bearer "+t.token)
+	req.Header.Set("Accept", t.accept)
+	resp, err := t.base.RoundTrip(req)
+	if err == nil && resp.StatusCode == http.StatusUnauthorized {
+		t.rejected.Store(true)
+	}
+	return resp, err
+}
+
+func (u *Updater) githubClient(endpoint, token, accept string, rejected *atomic.Bool) *http.Client {
+	c := u.client()
+	if token == "" {
+		return c
+	}
+	base := c.Transport
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	client := *c
+	client.Transport = githubTransport{base: base, endpoint: endpoint, token: token, accept: accept, rejected: rejected}
+	return &client
+}
+
 func (u *Updater) githubLatest(ctx context.Context) (*release, error) {
 	api := u.githubAPI
 	if api == "" {
@@ -106,11 +159,16 @@ func (u *Updater) githubLatest(ctx context.Context) (*release, error) {
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("User-Agent", download.UserAgent())
 	req.Header.Set("Accept-Encoding", "identity")
-	resp, err := u.client().Do(req)
+	token := u.settings().githubToken
+	var rejected atomic.Bool
+	resp, err := u.githubClient(githubAPI, token, "application/vnd.github+json", &rejected).Do(req)
 	if err != nil {
 		return nil, sourceError("连不上 GitHub（%s）", download.NetError(err, "")).WithAdvice(hostproxy.Advice())
 	}
 	defer resp.Body.Close()
+	if rejected.Load() {
+		return nil, errGitHubToken
+	}
 	if resp.StatusCode != http.StatusOK {
 		hint := ""
 		if resp.StatusCode == 403 || resp.StatusCode == 429 {
@@ -123,6 +181,7 @@ func (u *Updater) githubLatest(ctx context.Context) (*release, error) {
 		Body    string `json:"body"`
 		HTMLURL string `json:"html_url"`
 		Assets  []struct {
+			ID     int64  `json:"id"`
 			Name   string `json:"name"`
 			URL    string `json:"browser_download_url"`
 			Size   int64  `json:"size"`
@@ -142,8 +201,9 @@ func (u *Updater) githubLatest(ctx context.Context) (*release, error) {
 	if !requiresManifest(body.TagName) {
 		name, top = "ModAVD-"+ver+".zip", "ModAVD-"+ver
 	}
+	mi := parseMachineLine(body.Body, u.Log)
 	r := &release{source: SourceGitHub, tag: strings.TrimSpace(body.TagName), version: v,
-		minAutoMAS: parseMinAutoMAS(body.Body), topDir: top, pageURL: body.HTMLURL}
+		minAutoMAS: mi.minAutoMAS, minUpdater: mi.minUpdater, nextOnly: mi.nextOnly, topDir: top, pageURL: body.HTMLURL}
 	for _, a := range body.Assets {
 		if a.Name != name {
 			continue
@@ -152,6 +212,7 @@ func (u *Updater) githubLatest(ctx context.Context) (*release, error) {
 			return nil, sourceError("GitHub 返回的附件信息不完整: %s", a.Name)
 		}
 		r.assetName, r.url, r.size = a.Name, a.URL, a.Size
+		r.githubAssetID, r.githubToken = a.ID, token
 		if m := digestRe.FindStringSubmatch(a.Digest); m != nil {
 			r.sha256 = strings.ToLower(m[1])
 		}
@@ -247,8 +308,9 @@ func (u *Updater) mirrorLatest(ctx context.Context, cdk string, base *Version) (
 	if !ok {
 		return nil, &mirrorError{Msg: fmt.Sprintf("认不出 Mirror 酱上最新版本的版本号: %q", d.VersionName)}
 	}
+	mi := parseMachineLine(d.ReleaseNote, u.Log)
 	r := &release{source: SourceMirrorChyan, tag: strings.TrimSpace(d.VersionName), version: v,
-		minAutoMAS: parseMinAutoMAS(d.ReleaseNote)}
+		minAutoMAS: mi.minAutoMAS, minUpdater: mi.minUpdater, nextOnly: mi.nextOnly}
 	if d.URL == "" {
 		return r, nil
 	}
@@ -275,19 +337,40 @@ func (u *Updater) mirrorLatest(ctx context.Context, cdk string, base *Version) (
 
 var machineLineRe = regexp.MustCompile(`^<!--\s*modavd:\s*(\{.*\})\s*-->$`)
 
-// parseMinAutoMAS is the min_automas of the release note's machine line (its first line); "" when none.
-func parseMinAutoMAS(note string) string {
+// machineInfo is what the release note's machine line (its first line, `<!-- modavd: {...} -->`) declares about
+// installing this release. A missing or malformed field is the zero value: the update behaves as it did before
+// the field existed.
+type machineInfo struct {
+	minAutoMAS string // the AUTO-MAS version the caller must have, "" when none
+	minUpdater string // the ModAVD version this updater must already run, "" when none
+	nextOnly   bool   // the package carries only the Next engine
+}
+
+// parseMachineLine reads the machine line of a release note. min_updater counts only when it is a version;
+// next_only only when it is a boolean.
+func parseMachineLine(note string, log *logx.Logger) machineInfo {
 	first, _, _ := strings.Cut(strings.ReplaceAll(note, "\r\n", "\n"), "\n")
 	m := machineLineRe.FindStringSubmatch(strings.TrimSpace(first))
 	if m == nil {
-		return ""
+		return machineInfo{}
 	}
 	var line map[string]any
 	if json.Unmarshal([]byte(m[1]), &line) != nil {
-		return ""
+		return machineInfo{}
 	}
-	s, _ := line["min_automas"].(string)
-	return strings.TrimSpace(s)
+	var info machineInfo
+	info.minAutoMAS, _ = line["min_automas"].(string)
+	info.minAutoMAS = strings.TrimSpace(info.minAutoMAS)
+	if raw, present := line["min_updater"]; present {
+		s, _ := raw.(string)
+		if _, ok := ParseVersion(s); ok {
+			info.minUpdater = strings.TrimSpace(s)
+		} else {
+			log.Warnf("发布说明里的 min_updater 不是有效版本号，已忽略")
+		}
+	}
+	info.nextOnly, _ = line["next_only"].(bool)
+	return info
 }
 
 // ---- download
@@ -342,6 +425,9 @@ func (u *Updater) download(ctx context.Context, r *release) (string, error) {
 		if lastErr == nil {
 			break
 		}
+		if errors.Is(lastErr, errGitHubToken) {
+			return "", lastErr
+		}
 		if u.nativeUpdates() && errs.CodeOf(lastErr) == errs.PrecheckFailed {
 			return "", lastErr
 		}
@@ -394,6 +480,16 @@ func hashOr(p string) string {
 	return s
 }
 
+func (u *Updater) assetClient(r *release, rejected *atomic.Bool) (download.Client, string) {
+	d := download.Client{HTTP: u.client(), StallTimeout: u.stallTimeout}
+	if r.source != SourceGitHub || r.githubAssetID <= 0 || r.githubToken == "" {
+		return d, r.url
+	}
+	endpoint := fmt.Sprintf("%s/assets/%d", githubReleases, r.githubAssetID)
+	d.HTTP = u.githubClient(endpoint, r.githubToken, "application/octet-stream", rejected)
+	return d, endpoint
+}
+
 // fetch preserves MirrorChyan's fresh-download policy; GitHub can resume a verified range.
 func (u *Updater) fetch(ctx context.Context, r *release, part, label string) error {
 	last := time.Time{}
@@ -403,7 +499,8 @@ func (u *Updater) fetch(ctx context.Context, r *release, part, label string) err
 	if st, err := os.Stat(part); err == nil && st.Size() >= r.size {
 		fresh = true
 	}
-	d := download.Client{HTTP: u.client(), StallTimeout: u.stallTimeout}
+	var rejected atomic.Bool
+	d, rawURL := u.assetClient(r, &rejected)
 	var beforeWrite func() error
 	if u.nativeUpdates() {
 		beforeWrite = func() error {
@@ -413,7 +510,7 @@ func (u *Updater) fetch(ctx context.Context, r *release, part, label string) err
 			return u.checkSpace()
 		}
 	}
-	return d.File(ctx, download.FileOptions{URL: r.url, Path: part, Label: label, Size: r.size,
+	err := d.File(ctx, download.FileOptions{URL: rawURL, Path: part, Label: label, Size: r.size,
 		Fresh:       fresh,
 		BeforeWrite: beforeWrite,
 		Progress: func(done int64) {
@@ -423,6 +520,10 @@ func (u *Updater) fetch(ctx context.Context, r *release, part, label string) err
 			}
 		},
 	})
+	if rejected.Load() {
+		return errGitHubToken
+	}
+	return err
 }
 
 // hashBytes is SHA-256 in lower hex.

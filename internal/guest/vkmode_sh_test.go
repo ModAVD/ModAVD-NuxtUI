@@ -37,6 +37,7 @@ func vkFiles(pkg string) string { return vkMedia + "/" + pkg + "/files" }
 
 func newVKGuest(t *testing.T) *vkGuest {
 	t.Helper()
+	testutil.SkipGuestShellOnWindows(t)
 	sh, err := exec.LookPath("sh")
 	if err != nil {
 		t.Skip("no sh")
@@ -208,6 +209,25 @@ func (g *vkGuest) wantNoTemp(pkg, what string) {
 			g.t.Errorf("%s: temporary file %s left", what, e.Name())
 		}
 	}
+}
+
+func TestVulkanModeIdlePass(t *testing.T) {
+	g := newVKGuest(t)
+	const base = "/data/local/tmp/modavd-vkmode"
+	const note = base + "/." + vkBili + ".note"
+	g.write(note, "set to Vulkan")
+	g.run("once")
+	if g.exists(note) {
+		t.Fatal("left a note after uninstall")
+	}
+	checkIdlePass(t, g.path(base), g.run)
+	g.install(vkBili, vkBUID)
+	g.run("once")
+	g.wantVulkan(vkBili, vkBUID, "first pass after install")
+	checkIdlePass(t, g.path(base), g.run) // the game is installed, but already configured
+	g.write(vkFiles(vkBili)+"/customvulkancaps.bin", "")
+	g.run("once")
+	g.wantVulkan(vkBili, vkBUID, "first pass after losing the selection")
 }
 
 func TestVulkanModeNotInstalled(t *testing.T) {

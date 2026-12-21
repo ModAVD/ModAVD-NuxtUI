@@ -7,6 +7,8 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -14,8 +16,10 @@ import (
 
 	"modavd/internal/bootscreen"
 	"modavd/internal/emu"
+	"modavd/internal/engine"
 	"modavd/internal/errs"
 	"modavd/internal/testutil"
+	"modavd/internal/usage"
 )
 
 func TestLoginCookieFlow(t *testing.T) {
@@ -54,6 +58,23 @@ func TestLoginCookieFlow(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusFound || resp.Header.Get("Set-Cookie") != "" {
 		t.Fatalf("wrong token: status %d, Set-Cookie %q", resp.StatusCode, resp.Header.Get("Set-Cookie"))
+	}
+}
+
+func TestStorageUsage(t *testing.T) {
+	h := newHarness(t, nil)
+	expectError(t, h.do("GET", "/api/usage", nil, noCookie), http.StatusUnauthorized, "unauthorized")
+	var first, second usage.Result
+	expect(t, h.do("GET", "/api/usage", nil), http.StatusOK, &first)
+	if err := os.MkdirAll(h.s.root.LogsDir(), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(h.s.root.LogsDir(), "sample"), make([]byte, 8192), 0600); err != nil {
+		t.Fatal(err)
+	}
+	expect(t, h.do("GET", "/api/usage", nil), http.StatusOK, &second)
+	if second.LogsBytes <= first.LogsBytes || second.FreeBytes == nil || second.Instances == nil {
+		t.Fatalf("usage %+v -> %+v", first, second)
 	}
 }
 
@@ -123,6 +144,39 @@ func TestErrorStatusMapping(t *testing.T) {
 	}
 }
 
+func TestCreateHTTPDefaultEngine(t *testing.T) {
+	t.Setenv(engine.PreviewEnv, "")
+	for _, tc := range []struct {
+		name, body string
+		want       engine.Kind
+	}{
+		{"omitted", "{}", engine.Next},
+		{"explicit next", `{"engine":"next"}`, engine.Next},
+		{"empty engine", `{"engine":""}`, engine.Next},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, nil)
+			var j jobView
+			expect(t, h.do("POST", "/api/instances", tc.body), http.StatusAccepted, &j)
+			h.waitJob(j.ID, stateIs(stateDone))
+			h.f.mu.Lock()
+			defer h.f.mu.Unlock()
+			if len(h.f.created) != 1 || h.f.created[0].Engine != tc.want {
+				t.Fatalf("create requests: %+v; want engine %s", h.f.created, tc.want)
+			}
+		})
+	}
+	t.Run("explicit classic is refused", func(t *testing.T) {
+		h := newHarness(t, nil)
+		expectError(t, h.do("POST", "/api/instances", `{"engine":"classic"}`), http.StatusBadRequest, errs.Usage)
+		h.f.mu.Lock()
+		defer h.f.mu.Unlock()
+		if len(h.f.created) != 0 {
+			t.Fatalf("created %+v", h.f.created)
+		}
+	})
+}
+
 func TestCreateUpdateDelete(t *testing.T) {
 	h := newHarness(t, nil)
 
@@ -162,7 +216,7 @@ func TestCreateUpdateDelete(t *testing.T) {
 	if r := c[1]; r.Title != "" || r.Index == nil || *r.Index != auto1.Index || r.MemoryMB != nil || r.CPU != nil || r.DataPartitionGB != nil || r.FPS != nil || r.Resolution != nil {
 		t.Fatalf("empty create request %+v", r)
 	}
-	if r := c[3]; !r.Resume || r.Index == nil || *r.Index != 3 {
+	if r := c[3]; !r.Resume || r.Engine != "" || r.Index == nil || *r.Index != 3 {
 		t.Fatalf("resume request %+v", r)
 	}
 
@@ -211,6 +265,22 @@ func TestCreateUpdateDelete(t *testing.T) {
 		t.Fatalf("delete result %+v", del)
 	}
 	expectError(t, h.do("DELETE", "/api/instances/2?confirm=1", nil), 404, errs.NotFound)
+}
+
+// TestCloneUnsupported: a clone the engine refuses (the new engine's first
+// version) is a job that fails with the reason; nothing is copied.
+func TestCloneUnsupported(t *testing.T) {
+	h := newHarness(t, nil)
+	h.f.mu.Lock()
+	h.f.cloneErr = errs.New(errs.Unsupported, "新引擎第一版不支持复制实例")
+	h.f.mu.Unlock()
+	var v jobView
+	expect(t, h.do("POST", "/api/instances/3/clone", "{}"), http.StatusAccepted, &v)
+	done := h.waitJob(v.ID, stateIs(stateFailed))
+	if done.Error == nil || done.Error.Code != errs.Unsupported ||
+		!strings.Contains(done.Error.Message, "新引擎第一版不支持复制实例") {
+		t.Fatalf("failed clone job %+v", done)
+	}
 }
 
 var testWeb = fstest.MapFS{
@@ -350,6 +420,13 @@ func TestUpdateSettings(t *testing.T) {
 	}
 	expectError(t, h.do("POST", "/api/update/settings", `{}`), 400, errs.Usage)
 	expectError(t, h.do("POST", "/api/update/settings", `{"source":"ftp"}`), 400, errs.InvalidArgument)
+	resp = h.do("POST", "/api/update/settings", `{"source":"github","github_token":"github_pat_fixture_428"}`)
+	body = readBody(t, resp)
+	if resp.StatusCode != http.StatusOK || strings.Contains(body, "github_pat_fixture_428") ||
+		!strings.Contains(body, `"github_token_set":true`) {
+		t.Fatalf("POST GitHub token: unexpected response %d", resp.StatusCode)
+	}
+	expectError(t, h.do("POST", "/api/update/settings", `{"github_token":"token with spaces"}`), 400, errs.InvalidArgument)
 	// a manager that cannot start itself again (no Options.Reopen) does not install
 	expectError(t, h.do("POST", "/api/update/apply", `{}`), 422, errs.Unsupported)
 }

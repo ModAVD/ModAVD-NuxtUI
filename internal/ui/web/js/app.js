@@ -4,9 +4,12 @@ import { t, translateStatic } from './i18n.js'; // first: it loads the locale (a
 import { h, icon, btn, setText, attr, hydrateIcons } from './dom.js';
 import { S, update, subscribe } from './store.js';
 import { api, connectEvents } from './api.js';
-import { initUI } from './ui.js';
-import { initGrid, renderGrid, viewState, setView } from './cards.js';
+import { initUI, toast, radioRow } from './ui.js';
+import { initGrid, renderGrid, summaryParts, setView } from './cards.js';
+import { setBootGateOpeners } from './bootgate.js';
+import { maybeShowClassicHint } from './classic-hint.js';
 import { openCreate, openSettings, openDelete, openDeleteMany } from './forms.js';
+import { openComponentFetch } from './diagnostics.js';
 import { openProxy } from './proxy.js';
 import { runCheck, openFeedback, openComponents, openActivity, renderComponentsChip, renderFeedbackChip } from './panels.js';
 import { openViewer, openLogs } from './viewer.js';
@@ -22,37 +25,17 @@ const bootAt = Date.now();
 const load = (k) => { try { return localStorage.getItem(k); } catch { return null; } }; // storage blocked: defaults
 const save = (k, v) => { try { localStorage.setItem(k, v); } catch { /* storage blocked: not remembered */ } };
 
-// A row of icon radios (roving tabindex, arrow keys move and pick). apply(v) returns the value it settled on.
-function radioRow(el, apply) {
-  const btns = [...el.children];
-  const set = (v, remember) => {
-    v = apply(v, remember);
-    for (const b of btns) {
-      b.setAttribute('aria-checked', b.dataset.v === v);
-      b.tabIndex = b.dataset.v === v ? 0 : -1;
-    }
-  };
-  for (const b of btns) b.addEventListener('click', () => set(b.dataset.v, true));
-  el.addEventListener('keydown', (e) => {
-    const d = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[e.key];
-    if (!d) return;
-    e.preventDefault();
-    const next = btns[(btns.findIndex((b) => b.tabIndex === 0) + d + btns.length) % btns.length];
-    set(next.dataset.v, true);
-    next.focus();
-  });
-  return set;
-}
-
 // ---- theme: 系统 / 浅色 / 深色, saved by the back end for this Windows user (the emulators' title bars follow it from
 // their next start; theme.js), copied in this browser profile to show it at once (?theme= for screenshots, not saved)
 hydrateIcons(document.body);
 translateStatic(document); // the locale is loaded by i18n.js before this module runs
+window.modavdWindowLabels = { maximize: t('最大化'), restore: t('还原') };
 let themePicked = false;
 const setTheme = radioRow($('themeSeg'), (theme, remember) => {
   theme = normalTheme(theme);
   if (theme === 'system') delete document.documentElement.dataset.theme;
   else document.documentElement.dataset.theme = theme;
+  window.modavdWindowTheme?.(theme);
   if (remember) {
     themePicked = true;
     save('modavd.theme', theme);
@@ -76,7 +59,18 @@ if (!themeParam) {
 // before the locale is read
 
 // ---- wiring
+// the focus ring is for the keyboard only (html.kbd): WebView2 focuses a dialog's first control on open and gives the focus
+// back on close, which looked like an error frame to a mouse user. Tab, the arrows, Enter, Space and Escape turn it on, a pointer turns it off.
+const NAV_KEYS = new Set(['Tab', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End', 'PageUp', 'PageDown', 'Enter', ' ', 'Escape']);
+addEventListener('keydown', (e) => { if (NAV_KEYS.has(e.key)) document.documentElement.classList.add('kbd'); }, true);
+addEventListener('pointerdown', () => document.documentElement.classList.remove('kbd'), true);
+
 initUI();
+A.setOnStartQueued((inst) => {
+  void maybeShowClassicHint(inst, async (i) => (await import('./game-import.js')).openGameImport(i));
+});
+// a blocked 开机's way out (bootgate.js): the 组件 page, the new engine's download, or a toast
+setBootGateOpeners({ openComponents, openComponentFetch, toast });
 initGrid($('grid'));
 // ---- 卡片 / 列表 (?view= for screenshots, not remembered)
 radioRow($('viewSeg'), (v, remember) => {
@@ -88,8 +82,15 @@ radioRow($('viewSeg'), (v, remember) => {
 $('compChip').onclick = () => openComponents();
 $('feedbackChip').onclick = () => openFeedback();
 $('updChip').onclick = () => openManagerSettings();
-$('createBtn').onclick = $('emptyCreate').onclick = openCreate;
+const openCreateInstance = () => openCreate({ fetch: openComponentFetch });
+$('createBtn').onclick = $('emptyCreate').onclick = openCreateInstance;
 $('deleteManyBtn').onclick = () => openDeleteMany();
+$('arrangeBtn').onclick = async () => {
+  const button = $('arrangeBtn');
+  button.disabled = true;
+  try { await A.arrangeWindows(); }
+  finally { button.disabled = false; }
+};
 
 const failBox = $('failState');
 const sigs = {};
@@ -125,9 +126,7 @@ function render() {
   const failed = !list && S.loadError;
   if (list) {
     setText($('instCount'), t('{n} 台', { n: list.instances.length }));
-    const c = { online: 0, starting: 0, stopping: 0, offline: 0, creating: 0, createfail: 0 };
-    for (const inst of list.instances) c[viewState(inst).key.replace('error', 'offline')]++;
-    const parts = [['ok', c.online, t('运行中')], ['warn', c.starting, t('开机中')], ['warn', c.creating, t('新建中')], ['warn', c.stopping, t('关机中')], ['err', c.createfail, t('新建失败')], ['idle', c.offline, t('已关机')]].filter((p) => p[1]);
+    const parts = summaryParts(list);
     if (changed('sum', parts.join('|'))) $('summary').replaceChildren(...parts.map(([tone, k, label]) => h('span', { class: 'sum-item tone-' + tone, text: `${k} ${label}` })));
     const full = list.instances.length >= 9;
     attr($('createBtn'), 'aria-disabled', full || null);
@@ -135,6 +134,7 @@ function render() {
   }
   $('createBtn').hidden = none || !!failed;
   $('deleteManyBtn').hidden = none || !!failed || !list || list.instances.length < 2;
+  $('arrangeBtn').hidden = !!failed || !root?.arrange_windows_supported || !list || list.instances.length < 2;
   $('viewSeg').hidden = none || !!failed;
   $('summary').hidden = none;
   $('grid').hidden = !!failed || none;
@@ -166,7 +166,7 @@ function render() {
     opened = true;
     const [k, a] = (params.get('open') || '').split(':');
     const i = Number(a);
-    const fn = { create: openCreate, components: () => openComponents(), check: () => openComponents(), activity: () => openActivity(), update: () => openManagerSettings('update'), feedback: () => openFeedback(), settings: () => openSettings(i), delete: () => openDelete(i),
+    const fn = { create: openCreateInstance, components: () => openComponents(), check: () => openComponents(), activity: () => openActivity(), update: () => openManagerSettings('update'), feedback: () => openFeedback(), settings: () => openSettings(i), delete: () => openDelete(i),
       proxy: () => openProxy(i), viewer: () => openViewer(i), logs: () => openLogs(i, params.get('kind')) }[k];
     if (fn) setTimeout(fn, 30);
   }

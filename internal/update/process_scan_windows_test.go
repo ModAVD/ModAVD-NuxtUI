@@ -88,6 +88,7 @@ func TestInstallAfterProcessSnapshotExit(t *testing.T) {
 					return path, err
 				})
 			}
+			longerReplaceRetry(t) // the child exits during the scan; the swap follows at once
 			st, err := u.Install(context.Background())
 			if err != nil || !st.Updated || st.Phase != phaseIdle || scans != 3 || reads != 2 ||
 				read(t, r, "sdk/emulator/emulator.exe") != "emulator mas-37" {
@@ -128,7 +129,7 @@ func TestProcessScanUnreadableImageIdentity(t *testing.T) {
 					t.Fatalf("live unreadable process lost Unknown: %+v, %v", uses, err)
 				}
 				return uses, err
-			}, time.Now, func(time.Duration) { t.Fatal("unknown process must block without waiting") })
+			}, noMCPStop(t), time.Now, func(time.Duration) { t.Fatal("unknown process must block without waiting") })
 			if got := errs.CodeOf(err); c.wantBusy && got != errs.Busy || !c.wantBusy && err != nil {
 				t.Fatalf("wantBusy=%v, err=%v", c.wantBusy, err)
 			}

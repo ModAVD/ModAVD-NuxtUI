@@ -1,31 +1,11 @@
 package emu
 
-// The arm64 execution bridge by default (10-30). A new instance gets the bridge's boot marker at create, so its
-// first boot is already writable (the emulator boots writable while the marker is there, qemu fixq36 0001). A start
-// that finds the marker while the guest's native bridge is still the stock translator runs the package's own
-// tools\modavd-bridge.ps1 install once its setup is done. The script stays the one implementation of the install:
-// remount, push the three payload files, edit vendor build.prop, set the GL transport to asg, verify.
-//
-// The package carries the payload (sdk\emulator\resources\modavd), so an update of the package brings new files the
-// instances that have the bridge do not have yet (a fix in the companion library, say). A start that launched such an
-// instance and finds the guest's files differing from the payload runs the same install, which replaces only the files
-// that differ, and boots cold once so the guest loads them (bridgeOutdated, updateBridge).
-//
-// It runs without -Reboot: where the script would reboot the guest (the first remount only turns verity off; the new
-// build.prop line is read at boot) modavd shuts the instance down and boots it cold instead. A guest reboot under
-// WHPX can leave one vCPU deaf to IPIs, and the guest then spins in smp_call_function forever (10-30 bridge-default
-// regression: soft lockup in toggle_allocation_gate right after the install's `adb reboot`; a cold boot does not
-// reset vCPUs in place.
-//
-// Instances AUTO-MAS creates and boots itself never come through here; `modavd bridge <i> install` does them (and
-// any older instance).
-
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
+	emuboot "modavd/internal/emu/boot"
+	emubridge "modavd/internal/emu/bridge"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -34,6 +14,8 @@ import (
 	"time"
 
 	"modavd/internal/avd"
+	"modavd/internal/emu/contract"
+	"modavd/internal/engine"
 	"modavd/internal/errs"
 	"modavd/internal/host"
 	"modavd/internal/jsonord"
@@ -43,7 +25,7 @@ import (
 
 const (
 	// bridgeMarkerName is the boot marker modavd-bridge.ps1 places (Set-WritableMarker) and removes on uninstall.
-	bridgeMarkerName = "modavd-writable-system"
+	bridgeMarkerName = contract.WritableSystemMarker
 	// bridgeProp is ro.dalvik.vm.native.bridge once the bridge is installed.
 	bridgeProp = "libmodavd_bridge.so"
 	// bridgeScriptName is the script in <root>\tools.
@@ -70,7 +52,13 @@ var bridgeQemuGoneWait = 30 * time.Second
 // uninstall`) or created the instance without it, so no start puts it back (before a downgrade, say). Absent or
 // anything else: every start that launches the instance makes sure it has the bridge (10-30: users are not meant to
 // install it themselves).
-const bridgeMetaKey = "bridge"
+const bridgeMetaKey = avd.BridgeKey
+
+// bridgeEnabled never grants a capability to an unknown or unsupported engine.
+func bridgeEnabled(kind engine.Kind, disabled bool) bool {
+	spec, ok := engine.For(kind)
+	return ok && spec.Features.Bridge && !disabled
+}
 
 // bridgeWanted: instance i, whose config.ini the caller already read (cfg, avd.Instance.Config), gets the bridge on
 // its starts. Never for an arm64 guest (bridgeGuestSupported); otherwise unless instances.<i>.bridge is false.
@@ -79,15 +67,8 @@ func (m *Manager) bridgeWanted(i int, cfg *avd.Ini) bool {
 		return false
 	}
 	meta := m.Root.InstanceMeta(i)
-	if meta == nil {
-		return true
-	}
-	v := meta.Get(bridgeMetaKey)
-	if v == nil {
-		return true
-	}
-	b, isBool := v.BoolVal()
-	return !isBool || b
+	kind, _ := engine.Of(meta)
+	return bridgeEnabled(kind, avd.BridgeDisabledMeta(meta))
 }
 
 func (m *Manager) setBridgeWanted(i int, on bool) error {
@@ -108,13 +89,7 @@ func bridgeMarker(r *root.Root, i int) string { return filepath.Join(avd.Dir(r, 
 // call this on every poll, so a file opened here would stand in the way of AUTO-MAS deleting the instance (see
 // root.OpenShared).
 func bridgeGuestSupported(cfg *avd.Ini) bool {
-	for _, key := range []string{"abi.type", "hw.cpu.arch"} {
-		switch strings.ToLower(cfg.Value(key)) {
-		case "arm64", "arm64-v8a", "aarch64":
-			return false
-		}
-	}
-	return true
+	return contract.BridgeGuestSupported(cfg)
 }
 
 // writeBridgeMarker places the boot marker unless it is there already.
@@ -151,108 +126,6 @@ func (m *Manager) bridgePending(ctx context.Context, i int) bool {
 	}
 	b := bridgeGuest(m, ctx, i)
 	return b != "" && b != bridgeProp
-}
-
-// bridgePayload are the payload files (as named in the package's payload directory) and where the script installs
-// them in the guest (modavd-bridge.ps1 $script:Items).
-var bridgePayload = []struct{ name, target string }{
-	{"libmodavd_bridge.so", "/system/lib64/libmodavd_bridge.so"},
-	{"libmodavd_gate.so", "/system/lib64/libmodavd_gate.so"},
-	{"modavd_bridge.rc", "/system/etc/init/modavd_bridge.rc"},
-}
-
-// bridgeGuestHashTimeout bounds the guest's sha256sum of the three installed files (a few MB).
-const bridgeGuestHashTimeout = 15 * time.Second
-
-// bridgePayloadDir is the payload of the SDK the instance runs on (the script's default is <root>\sdk, the same in a
-// package root).
-func (m *Manager) bridgePayloadDir() string {
-	return filepath.Join(m.Root.RuntimeSDK(), "emulator", "resources", "modavd")
-}
-
-// payloadHashes is the SHA-256 (lowercase hex) of each payload file in dir, by its guest target; ok=false when one
-// is missing or unreadable (the script then refuses to install anyway).
-func payloadHashes(dir string) (map[string]string, bool) {
-	sums := map[string]string{}
-	for _, f := range bridgePayload {
-		b, err := os.ReadFile(filepath.Join(dir, f.name))
-		if err != nil {
-			return nil, false
-		}
-		sum := sha256.Sum256(b)
-		sums[f.target] = hex.EncodeToString(sum[:])
-	}
-	return sums, true
-}
-
-// bridgePayloadTargets are the guest paths of the payload files.
-func bridgePayloadTargets() []string {
-	targets := make([]string, len(bridgePayload))
-	for k, f := range bridgePayload {
-		targets[k] = f.target
-	}
-	return targets
-}
-
-// bridgeGuestHashScript prints, for each of targets, "<sha256> <target>", "- <target>" when it is not there and
-// "? <target>" when it is there but cannot be hashed (POSIX sh: the guest's mksh, sh in the tests).
-func bridgeGuestHashScript(targets []string) string {
-	return "for f in " + strings.Join(targets, " ") + `; do if [ ! -e "$f" ]; then echo "- $f"; ` +
-		`elif s=$(sha256sum "$f" 2>/dev/null); then echo "${s%% *} $f"; else echo "? $f"; fi; done`
-}
-
-// payloadStale compares the guest's answer to bridgeGuestHashScript (out) with the package's payload (want, by
-// target): stale when a file is not there in the guest or differs. known=false when out does not give a hash or "-"
-// for every file (adb failed or cut it short, a file could not be hashed): nothing is decided then.
-func payloadStale(want map[string]string, out string) (stale, known bool) {
-	got := map[string]string{}
-	for _, line := range outputLines(out) {
-		if f := strings.Fields(line); len(f) == 2 {
-			got[f[1]] = strings.ToLower(f[0])
-		}
-	}
-	for target, sum := range want {
-		g := got[target]
-		if g != "-" && !isSHA256Hex(g) {
-			return false, false
-		}
-		if g != sum {
-			stale = true
-		}
-	}
-	return stale, true
-}
-
-// isSHA256Hex: s is 64 lowercase hex digits.
-func isSHA256Hex(s string) bool {
-	if len(s) != 64 {
-		return false
-	}
-	for _, c := range s {
-		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
-			return false
-		}
-	}
-	return true
-}
-
-// bridgeOutdated: the booted guest runs the bridge, and its files are not those of the package's payload (missing or
-// different). false when anything is unknown: the payload incomplete, adb not answering.
-func (m *Manager) bridgeOutdated(ctx context.Context, i int) bool {
-	if !regularFile(bridgeMarker(m.Root, i)) || m.guestBridge(ctx, i) != bridgeProp {
-		return false
-	}
-	want, ok := payloadHashes(m.bridgePayloadDir())
-	if !ok {
-		m.Log.Debugf("实例 %d：执行桥载荷 %s 不全，不比对", i, m.bridgePayloadDir())
-		return false
-	}
-	res := m.shell(ctx, i, bridgeGuestHashScript(bridgePayloadTargets()), bridgeGuestHashTimeout)
-	if res.Code != 0 {
-		return false
-	}
-	stale, known := payloadStale(want, res.Out)
-	return known && stale
 }
 
 // bridgeRun is one run of modavd-bridge.ps1.
@@ -343,16 +216,17 @@ func (m *Manager) finishBridge(ctx context.Context, i int, opt StartOptions, res
 		return res, err
 	}
 	// Two starts of one instance (CLI, MCP, the manager) must not install at the same time: the second one leaves it.
-	lock, ok, err := host.TryLock(m.lockPath(i, "bridge"))
+	lock, ok, err := m.takeBridgeLock(i, opt.bridgeBoot)
 	if err != nil || !ok {
 		res.Warnings = append(res.Warnings, fmt.Sprintf("实例 %d 的执行桥正由另一次 modavd 在装，这次不装", i))
 		return res, nil
 	}
 	r, err := m.installBridge(ctx, i, opt, res, bridgeInstallRounds)
+	m.discardUnusedBridgeBackup(i)
 	lock.Unlock()
 	// the instance in the result was read under this lock: the install is over now
 	if r != nil && r.Instance.Busy == "bridging" {
-		r.Instance.Busy = busyOf(m.stopping(i), false, false)
+		r.Instance.Busy = emuboot.BusyOf(m.stopping(i), false, false)
 	}
 	return r, err
 }
@@ -438,161 +312,54 @@ func (m *Manager) installBridge(ctx context.Context, i int, opt StartOptions, re
 	return res, nil
 }
 
-// updateBridge is the last step of a start that launched an instance with the bridge (Start calls it when the install
-// step had nothing to do). When the guest's files are not the package's payload (bridgeOutdated: the package was
-// updated since), the script's install replaces the files that differ (each is pushed under a temporary name, checked
-// against the payload's hash and renamed into place), and one cold boot (same window and timeout, without the bridge
-// step: it is the start's last boot) loads them. Decided under the bridge lock: another modavd holding it is installing or updating already.
-//
-// The files the guest has keep working, so the update waits for a later start while an install holds the guest lock
-// or an app is in the foreground once the setup is done (someone began to use the instance meanwhile; the update
-// restarts adbd and boots cold), and a script that fails is only a warning, as in finishBridge.
-func (m *Manager) updateBridge(ctx context.Context, i int, opt StartOptions, res *StartResult) (*StartResult, error) {
-	lock, ok, err := host.TryLock(m.lockPath(i, "bridge"))
-	if err != nil {
-		res.Warnings = append(res.Warnings, fmt.Sprintf("实例 %d 的执行桥锁文件打不开，这次不看执行桥要不要更新: %v", i, err))
-		return res, nil
-	}
-	if !ok {
-		m.Log.Debugf("实例 %d 的执行桥锁在别的 modavd 手里（它在装或在更新），这次不看执行桥要不要更新", i)
-		return res, nil
-	}
-	r, err := m.updateBridgeLocked(ctx, i, opt, res)
-	lock.Unlock()
-	// the instance in the result was read under this lock: the update is over now
-	if r != nil && r.Instance.Busy == "bridging" {
-		r.Instance.Busy = busyOf(m.stopping(i), false, false)
-	}
-	return r, err
-}
-
-func (m *Manager) updateBridgeLocked(ctx context.Context, i int, opt StartOptions,
-	res *StartResult) (*StartResult, error) {
-	bridgeStale := bridgeOutdatedHook(m, ctx, i)
-	installerStale := installerXOutdatedHook(m, ctx, i)
-	if !bridgeStale && !installerStale {
-		return res, nil
-	}
-	col := &logx.Collector{}
-	mm := m.withLog(col.Sink())
-	if b, blocked := mm.bridgeUpdateBlocked(ctx, i); blocked {
-		detail := ""
-		if b.detail != "" {
-			detail = "（" + b.detail + "）"
-		}
-		if bridgeStale {
-			mm.Log.Warnf("实例 %d 的执行桥文件和根目录里的载荷不一样，但%s%s；更新要冷启动一次，这次先不更新，"+
-				"下次由 modavd 或管理器开机时再更新", i, b.what, detail)
-		} else {
-			mm.Log.Warnf("实例 %d 的应用安装器需要更新，但%s%s；下次由 modavd 或管理器开机时再更新", i, b.what, detail)
-		}
-		res.Warnings = append(res.Warnings, col.Messages()...)
-		return res, nil
-	}
-	needRestart := false
-	var logFile string
-	if bridgeStale {
-		mm.Log.Infof("ModAVD 实例 %d 的执行桥文件和根目录里的载荷不一样（多半是更新过 ModAVD 包）：现在更新，之后冷启动一次", i)
-		if opt.Progress != nil {
-			opt.Progress(Progress{Step: "bridge", Message: fmt.Sprintf("实例 %d 更新 arm64 执行桥", i), Done: 0,
-				Total: progressTotal})
-		}
-		run, err := bridgeScript(mm, ctx, i, "install", false)
-		logFile = run.LogFile
-		switch {
-		case err != nil && errs.As(err).Code == errs.Canceled:
-			res.Warnings = append(res.Warnings, col.Messages()...)
-			return nil, err
-		case err != nil:
-			mm.Log.Warnf("实例 %d 没更新上执行桥，下次开机再试: %v", i, err)
-		case run.Code != 0:
-			mm.Log.Warnf("实例 %d 没更新上执行桥（退出码 %d：%s），下次开机再试；日志 %s", i, run.Code, run.Last, run.LogFile)
-		case strings.Contains(run.Last, "什么都没改"):
-			// the script found the files current after all (mode and label included): nothing to load
-		default:
-			needRestart = true
-		}
-	}
-	if installerStale {
-		changed, ierr := installerXInstallHook(mm, ctx, i)
-		if ierr != nil {
-			if errors.Is(ierr, errInstallerXUnsafe) {
-				mm.Log.Warnf("实例 %d 应用安装器部署未能确认安全: %v", i, ierr)
-				return res, installerXRecoveryError(i, "true", ierr)
-			}
-			mm.Log.Warnf("实例 %d 没装上应用安装器 InstallerX-Revived，下次开机再试: %v", i, ierr)
-		} else if changed {
-			mm.Log.Infof("实例 %d 已写入应用安装器 InstallerX-Revived，随本次冷启动生效", i)
-			needRestart = true
-		}
-	}
-	if needRestart {
-		if err := opt.bridgeBoot.restart(); err != nil {
-			return nil, err
-		}
-		r2, err := m.bridgeRestart(ctx, i, opt)
-		if err != nil {
-			res.Warnings = append(res.Warnings, col.Messages()...)
-			return nil, errs.Wrap(errs.As(err).Code, err, fmt.Sprintf("实例 %d 更新执行桥后关机再开机失败: %v", i, err)).
-				WithAdvice(bridgeUpdateRecovery(i, bridgeMarker(m.Root, i), logFile))
-		}
-		r2.Warnings = append(res.Warnings, r2.Warnings...)
-		res = r2
-		if bridgeStale {
-			if bridgeOutdatedHook(mm, ctx, i) {
-				mm.Log.Warnf("实例 %d 更新执行桥后冷启动，客体里的文件还是旧的；日志 %s", i, logFile)
-			} else {
-				mm.Log.Infof("实例 %d 的执行桥已更新", i)
-			}
-		}
-	}
-	res.Warnings = append(res.Warnings, col.Messages()...)
-	return res, nil
-}
-
-// bridgeUpdateRecovery is the advice of a cold boot that failed after an update, in case the new files keep the
-// instance from booting. Without the marker the instance boots the stock system, where the bridge's files are not
-// there; uninstall then records that the instance wants no bridge (bridgeMetaKey), so no later start writes the
-// marker again (it still ends in one more cold boot, the script finding the system not writable). logFile is the
-// script's output ("" when it could not be written).
-func bridgeUpdateRecovery(i int, marker, logFile string) string {
-	s := fmt.Sprintf("要是新的执行桥让实例开不了机：先 modavd stop %d，删掉 %s，再跑 modavd bridge %d uninstall，"+
-		"以后就以不带执行桥的原版系统开机；等修好的 ModAVD 包出来，再 modavd bridge %d install", i, marker, i, i)
-	if logFile != "" {
-		s += "。执行桥脚本的日志：" + logFile
-	}
-	return s
-}
-
-// bridgeUpdateBlocked: an install holds the guest lock or an app is in the foreground (the rules of owedMountGate,
-// checked once; nothing stays held), so the update, which restarts adbd and boots cold, waits.
-func (m *Manager) bridgeUpdateBlocked(ctx context.Context, i int) (mountBlocker, bool) {
-	l, free, err := host.TryLock(m.guestLockPath(i))
-	if err != nil || !free {
-		return installBlocker(err), true
-	}
-	l.Unlock()
-	if allowed, front := guestFixMountAllowed(m.shell(ctx, i, foregroundProbeScript, 0).Out); !allowed {
-		return foregroundBlocker(front), true
-	}
-	return mountBlocker{}, false
-}
-
 // bridgeRestart shuts instance i down and boots it cold, without the bridge step (the caller does that).
 func (m *Manager) bridgeRestart(ctx context.Context, i int, opt StartOptions) (*StartResult, error) {
+	return m.coldRestart(ctx, i, opt, nil)
+}
+
+func (m *Manager) coldRestart(ctx context.Context, i int, opt StartOptions, expect *host.Process) (*StartResult, error) {
 	if err := m.installerXPendingError(i); err != nil {
 		return nil, err
 	}
-	sr, err := m.Stop(ctx, i, StopOptions{creating: opt.creating})
+	headlessNextTrial := opt.nextBridgeAction == "install" || opt.nextBridgeAction == "uninstall"
+	sr, err := m.Stop(ctx, i, StopOptions{creating: opt.creating, expect: expect, exactExpect: headlessNextTrial, traceOrigin: opt.stopTraceOrigin})
 	if err != nil {
 		return nil, err
+	}
+	if headlessNextTrial && sr.unverifiedQemuPID != 0 {
+		return nil, nextBridgeUnverifiedQemuError(i, sr.unverifiedQemuPID, errBootStopped)
+	}
+	if expect != nil && (sr.Method == "kept" || sr.Method == "already_offline") {
+		return nil, errBootStopped
 	}
 	if err := m.waitQemuGone(ctx, i); err != nil {
 		return nil, err
 	}
+	if opt.bootTraceReason == profileRestartReason {
+		if err := waitProfilePorts(ctx, m.Root.Ports().Console(i), host.BusyPorts); err != nil {
+			return nil, err
+		}
+	}
+	reason := opt.bootTraceReason
+	if reason == "" {
+		reason = "execution-bridge-restart"
+	}
 	r, err := bridgeStart(m, ctx, i, StartOptions{Window: opt.Window, Timeout: opt.Timeout, Progress: opt.Progress,
-		NoBridge: true, creating: opt.creating, bridgeBoot: opt.bridgeBoot})
+		// A regular Next module restart must preserve this boot's opt-out
+		// (or explicit request). A classic bridge restart still skips installation.
+		NoBridge: !opt.nextRestarted || opt.NoBridge, Headless: opt.nextRestarted && opt.Headless,
+		creating: opt.creating, nextRestarted: opt.nextRestarted, bootTraceReason: reason,
+		nextBridgeAction: opt.nextBridgeAction, bridgeLocked: opt.bridgeLocked || opt.nextBridgeAction != "",
+		bridgeBoot: opt.bridgeBoot, bridgeRecovery: opt.bridgeRecovery,
+		prefetchPackage: opt.prefetchPackage})
 	if err != nil {
+		// Only the new headless Next transaction owns cleanup of a second
+		// boot that actually launched, never the first or an adopted boot.
+		// A known PID without a creation time is diagnostic only: the
+		// caller still refuses to stop unless the full identity is verified.
+		if headlessNextTrial && r != nil && r.Launched && r.qemu.PID != 0 {
+			return r, err
+		}
 		return nil, err
 	}
 	r.Warnings = append(append([]string{}, sr.Warnings...), r.Warnings...)
@@ -616,11 +383,11 @@ type BridgeResult struct {
 // Hooks for the tests (Bridge without an emulator): how Bridge finds the instance's qemu at first, starts it (in
 // bridgeRestart too), reads the guest's native bridge and runs the script.
 var (
-	bridgeFindQemu     = (*Manager).findQemu
-	bridgeStart        func(m *Manager, ctx context.Context, i int, opt StartOptions) (*StartResult, error)
-	bridgeGuest        = (*Manager).guestBridge
-	bridgeScript       = (*Manager).runBridgeScript
-	bridgeOutdatedHook = (*Manager).bridgeOutdated
+	bridgeFindQemu    = (*Manager).findQemu
+	bridgeStart       func(m *Manager, ctx context.Context, i int, opt StartOptions) (*StartResult, error)
+	bridgeGuest       = (*Manager).guestBridge
+	bridgeScript      = (*Manager).runBridgeScript
+	bridgeGuestIDHook = (*Manager).guestBridgeID
 )
 
 // bridgeStart is set here: Start reaches bridgeRestart (the bridge step of a boot), so an initializer would be an
@@ -640,7 +407,8 @@ func init() { bridgeStart = (*Manager).Start }
 //     translator.
 //   - verify: the script's read-only verify; the instance must be running.
 //
-// An instance that was off is stopped again.
+// An instance that was off is stopped again except for restore and keep-current,
+// which start the instance with a window to verify the selected overlays.
 func (m *Manager) Bridge(ctx context.Context, i int, action string) (*BridgeResult, error) {
 	if err := requireWindows(); err != nil {
 		return nil, err
@@ -649,9 +417,26 @@ func (m *Manager) Bridge(ctx context.Context, i int, action string) (*BridgeResu
 	if err != nil {
 		return nil, err
 	}
+	if in.Engine == engine.Next {
+		result, _, err := m.nextBridgeCommand(ctx, i, action)
+		return result, err
+	}
+	// An engine without the bridge may not write a setting or marker, let alone
+	// boot: refuse before restore / keep-current (which boot) and before
+	// install / uninstall / verify.
+	if err := requireBridgeEngine(in); err != nil {
+		return nil, err
+	}
+	if action == "restore" || action == "keep-current" {
+		r, err := m.recoverBridge(ctx, i, action == "keep-current")
+		if err != nil {
+			return nil, err
+		}
+		return &BridgeResult{Index: i, Action: action, Installed: true, Message: fmt.Sprintf("实例 %d 已开机并核对执行桥", i), Warnings: r.Warnings}, nil
+	}
 	installerRecovery := action == "recover-installer" || action == keepStockInstallerAction
 	if !installerRecovery {
-		if err := m.notCreated(i, "不能装卸执行桥"); err != nil {
+		if err := m.creationAttempt().RequireReady(i, "不能装卸执行桥"); err != nil {
 			return nil, err
 		}
 	}
@@ -682,10 +467,25 @@ func (m *Manager) Bridge(ctx context.Context, i int, action string) (*BridgeResu
 		return nil, err
 	}
 	if installerRecovery {
+		if m.bridgeRecoveryPending(i) {
+			// Do not change the installer preference and then restore an overlay
+			// with a different installer. Repair its pending transaction first.
+			if !m.installerXPending(i) {
+				return nil, m.bridgePendingError(i)
+			}
+			if action == keepStockInstallerAction {
+				return nil, m.installerXPendingError(i)
+			}
+			r, err := m.recoverGuestInstaller(ctx, i, res, wasRunning)
+			if err == nil {
+				r.Message = emubridge.UpdateAdvice(i, "")
+			}
+			return r, err
+		}
 		return m.recoverGuestInstaller(ctx, i, res, wasRunning)
 	}
 	if action != "verify" {
-		if err := m.installerXPendingError(i); err != nil {
+		if err := m.overlayPendingError(i); err != nil {
 			return nil, err
 		}
 	}
@@ -774,7 +574,7 @@ func (m *Manager) Bridge(ctx context.Context, i int, action string) (*BridgeResu
 				WithAdvice(fmt.Sprintf("要卸执行桥，先运行 modavd playstore %d uninstall", i))
 		}
 		if m.gles32Wanted(i) {
-			// the line in /vendor/build.prop lives in the overlay the bridge's marker makes the emulator boot with (gles32.go)
+			// the line in /vendor/build.prop lives in the overlay the bridge's marker makes the emulator boot with (guesttune.go)
 			return nil, errs.Newf(errs.NotReady, "实例 %d 开着「报告 GLES 3.2」，它离不开执行桥带来的可写系统镜像", i).
 				WithAdvice(fmt.Sprintf("要卸执行桥，先运行 modavd gles32 %d off", i))
 		}
@@ -845,7 +645,7 @@ func (m *Manager) Bridge(ctx context.Context, i int, action string) (*BridgeResu
 		}
 		return res, nil
 	}
-	return nil, errs.Newf(errs.Usage, "只能是 install、uninstall、verify、recover-installer 或 keep-stock-installer，收到「%s」", action)
+	return nil, errs.Newf(errs.Usage, "只能是 install、uninstall、verify、restore、keep-current、recover-installer 或 keep-stock-installer，收到「%s」", action)
 }
 
 func markerExists(path string) bool {

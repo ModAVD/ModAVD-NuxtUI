@@ -27,30 +27,46 @@ type okEnvelope struct {
 type errEnvelope struct {
 	OK    bool      `json:"ok"`
 	Error ErrorInfo `json:"error"`
+	// Data: what the command had done before it failed (a canceled import's per-app results).
+	Data any `json:"data,omitempty"`
 }
 
-// fail reports err and returns its exit code.
-func (o *output) fail(err error) int {
+// fail reports err and returns its exit code. data, when given, is the partial result of the run.
+func (o *output) fail(err error, data ...any) int {
 	e := errs.As(err)
 	if e.Cause != nil {
 		o.log.Debugf("错误原因：%v", e.Cause)
+	}
+	var partial any
+	if len(data) > 0 {
+		partial = data[0]
 	}
 	switch {
 	case o.raw && o.json:
 		o.log.Errorf("%s", e.Error())
 	case o.json:
-		writeJSONLine(o.stdout, errEnvelope{OK: false, Error: errorInfo(e)})
+		writeJSONLine(o.stdout, errEnvelope{OK: false, Error: errorInfo(e), Data: partial})
 	default:
 		writeHumanError(o.stderr, e)
 	}
 	return errs.ExitCode(e)
 }
 
-// success prints data (envelope or summary). Non-zero only when the result could not be encoded.
+// success writes the command result in the requested format.
 func (o *output) success(cmd *command, data any) int {
 	if o.json {
 		if !writeJSONLine(o.stdout, okEnvelope{OK: true, Data: data}) {
 			return errs.ExitCode(errs.New(errs.Internal, ""))
+		}
+		return 0
+	}
+	if cmd.dataOutput {
+		line, err := encodeLine(data)
+		if err == nil {
+			_, err = o.stdout.Write(line)
+		}
+		if err != nil {
+			return o.fail(errs.Wrap(errs.Internal, err, "写不出 JSON 结果"))
 		}
 		return 0
 	}

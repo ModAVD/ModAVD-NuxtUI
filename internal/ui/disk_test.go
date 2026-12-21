@@ -29,39 +29,33 @@ func diskJob(t *testing.T, h *harness, i int, kind string, out any) jobView {
 	return done.jobView
 }
 
-func TestDiskJobs(t *testing.T) {
+func TestDiskInfoEndpoint(t *testing.T) {
 	h := newHarness(t, nil)
+	var info emu.DiskDetailsResult
+	expect(t, h.do("GET", "/api/instances/3/disk", nil), http.StatusOK, &info)
+	if info.Index != 3 || info.LogicalBytes != 64<<30 || info.OnDiskBytes == nil || *info.OnDiskBytes != 2<<30 ||
+		info.Sparse == nil || !*info.Sparse || info.Backing == nil || info.Backing.OnDiskBytes == nil || !*info.Backing.Sparse {
+		t.Fatalf("disk info %+v", info)
+	}
+	h.f.mu.Lock()
+	calls := slices.Clone(h.f.disk)
+	h.f.mu.Unlock()
+	if !slices.Equal(calls, []string{"details 3"}) {
+		t.Fatalf("backend calls %v", calls)
+	}
+	expectError(t, h.do("GET", "/api/instances/5/disk", nil), 400, errs.InvalidArgument)
+}
 
-	// info works while the instance is off: every size is there
-	var info emu.DiskInfoResult
-	v := diskJob(t, h, 3, kindDiskInfo, &info)
-	if v.State != stateDone || v.Error != nil || v.Progress == nil || v.Progress.Step != "done" {
-		t.Fatalf("info job %+v", v)
-	}
-	if info.Index != 3 || info.LogicalBytes != 64<<30 || info.OnDiskBytes == nil || *info.OnDiskBytes != 12<<30 || info.NeedsShutdown ||
-		info.AllocatedBytes == nil || *info.AllocatedBytes != 10<<30 || info.ReclaimableBytes == nil || *info.ReclaimableBytes != 2<<30 {
-		t.Fatalf("info result %+v", info)
-	}
+func TestDiskInfoEndpointError(t *testing.T) {
+	h := newHarness(t, nil)
+	h.f.diskErr = errs.New(errs.Busy, "实例没有关机")
+	expectError(t, h.do("GET", "/api/instances/3/disk", nil), http.StatusConflict, errs.Busy)
+}
 
-	// ... and while it runs: allocated and reclaimable are left out
-	h.f.put(4, emu.StatusOnline)
-	var running emu.DiskInfoResult
-	v = diskJob(t, h, 4, kindDiskInfo, &running)
-	if v.State != stateDone || !running.Running || !running.NeedsShutdown || running.AllocatedBytes != nil || running.ReclaimableBytes != nil {
-		t.Fatalf("info of a running instance %+v (%+v)", running, v)
-	}
-
-	var trim emu.DiskTrimResult
-	v = diskJob(t, h, 4, kindDiskTrim, &trim)
-	if v.State != stateDone || trim.Index != 4 || trim.DiscardMaxBytes != 2<<30 || v.Progress == nil || v.Progress.Step != "done" {
-		t.Fatalf("trim job %+v (%+v)", v, trim)
-	}
-	if v.Progress.Message != "实例 4 已触发磁盘回收" {
-		t.Fatalf("trim request must not claim guest completion: %+v", v.Progress)
-	}
-
+func TestDiskCompactJob(t *testing.T) {
+	h := newHarness(t, nil)
 	var compact emu.DiskCompactResult
-	v = diskJob(t, h, 3, kindDiskCompact, &compact)
+	v := diskJob(t, h, 3, kindDiskCompact, &compact)
 	if v.State != stateDone || compact.FreedBytes != 2<<30 || compact.BeforeOnDiskBytes != 12<<30 || compact.AfterOnDiskBytes != 10<<30 {
 		t.Fatalf("compact job %+v (%+v)", v, compact)
 	}
@@ -72,29 +66,67 @@ func TestDiskJobs(t *testing.T) {
 	h.f.mu.Lock()
 	calls := slices.Clone(h.f.disk)
 	h.f.mu.Unlock()
-	if !slices.Equal(calls, []string{"info 3", "info 4", "trim 4", "compact 3"}) {
+	if !slices.Equal(calls, []string{"compact 3"}) {
 		t.Fatalf("backend calls %v", calls)
-	}
-
-	// the result keeps emu's snake_case names (the page reads them)
-	var raw map[string]any
-	j := diskJob(t, h, 3, kindDiskInfo, &raw)
-	for _, k := range []string{"logical_bytes", "on_disk_bytes", "allocated_bytes", "reclaimable_bytes"} {
-		if _, ok := raw[k]; !ok {
-			t.Errorf("job %s: result has no %q: %v", j.ID, k, raw)
-		}
 	}
 }
 
-// emu refuses a trim of an instance that is not booted and a compact of one that runs; the job fails with its error.
-func TestDiskJobError(t *testing.T) {
+// emu refuses a compact of an instance that runs; the job fails with its error.
+func TestDiskCompactJobError(t *testing.T) {
 	h := newHarness(t, nil)
-	h.f.diskErr = errs.New(errs.Unsupported, "实例没有在运行").WithAdvice("先开机")
+	h.f.diskErr = errs.New(errs.Busy, "实例没有关机").WithAdvice("先关机")
 
-	v := diskJob(t, h, 3, kindDiskTrim, nil)
-	if v.State != stateFailed || v.Error == nil || v.Error.Code != errs.Unsupported || v.Error.Message != "实例没有在运行" ||
-		v.Error.Advice != "先开机" {
-		t.Fatalf("failed trim job %+v (error %+v)", v, v.Error)
+	v := diskJob(t, h, 3, kindDiskCompact, nil)
+	if v.State != stateFailed || v.Error == nil || v.Error.Code != errs.Busy || v.Error.Message != "实例没有关机" ||
+		v.Error.Advice != "先关机" {
+		t.Fatalf("failed compact job %+v (error %+v)", v, v.Error)
+	}
+}
+
+func TestDiskReclaimJob(t *testing.T) {
+	h := newHarness(t, nil)
+	var reclaim emu.DiskReclaimResult
+	v := diskJob(t, h, 3, kindDiskReclaim, &reclaim)
+	if v.State != stateDone || !reclaim.TrimConfirmed || reclaim.Compact == nil || !reclaim.Stopped || reclaim.Restarted {
+		t.Fatalf("reclaim job %+v (%+v)", v, reclaim)
+	}
+	if v.Progress == nil || v.Progress.Message != "实例 3 回收并整理完成，释放 2.0 GB" {
+		t.Fatalf("reclaim progress %+v", v.Progress)
+	}
+	h.f.mu.Lock()
+	calls := slices.Clone(h.f.disk)
+	h.f.mu.Unlock()
+	if !slices.Equal(calls, []string{"reclaim 3"}) {
+		t.Fatalf("backend calls %v", calls)
+	}
+
+	// yes (confirmed in the page) reaches the backend and the instance comes back
+	h = newHarness(t, nil)
+	var j jobView
+	expect(t, h.do("POST", "/api/instances/3/disk-reclaim", `{"yes":true}`), http.StatusAccepted, &j)
+	h.waitJob(j.ID, stateIs(stateDone))
+	var done struct {
+		Result emu.DiskReclaimResult `json:"result"`
+	}
+	expect(t, h.do("GET", "/api/jobs/"+j.ID, nil), http.StatusOK, &done)
+	if !done.Result.Restarted || done.Result.Stopped {
+		t.Fatalf("reclaim with yes: %+v", done.Result)
+	}
+}
+
+// A boot without root is not reclaimed: the job's message says only the compact ran.
+func TestDiskReclaimJobNoRoot(t *testing.T) {
+	h := newHarness(t, nil)
+	h.f.reclaim = &emu.DiskReclaimResult{Index: 3, Stopped: true,
+		ReclaimSkipped: true, ReclaimMessage: "这台实例关了 KernelSU，开机也没有 root",
+		Compact: &emu.DiskCompactResult{Index: 3, Overlay: "x", BeforeOnDiskBytes: 12 << 30, AfterOnDiskBytes: 10 << 30, FreedBytes: 2 << 30}}
+	var reclaim emu.DiskReclaimResult
+	v := diskJob(t, h, 3, kindDiskReclaim, &reclaim)
+	if v.State != stateDone || !reclaim.ReclaimSkipped || reclaim.ReclaimMessage == "" {
+		t.Fatalf("reclaim job %+v (%+v)", v, reclaim)
+	}
+	if v.Progress == nil || v.Progress.Message != "实例 3 没回收，只整理了磁盘，释放 2.0 GB" {
+		t.Fatalf("reclaim progress %+v", v.Progress)
 	}
 }
 
@@ -105,23 +137,21 @@ func TestDiskCompactBusy(t *testing.T) {
 
 	var j jobView
 	expect(t, h.do("POST", "/api/instances/3/disk-compact", `{}`), http.StatusAccepted, &j)
-	e := expectError(t, h.do("POST", "/api/instances/3/disk-info", `{}`), http.StatusConflict, errs.Busy)
-	t.Logf("busy message: %s", e.Message)
+	expectError(t, h.do("POST", "/api/instances/3/disk-compact", `{}`), http.StatusConflict, errs.Busy)
 	expectError(t, h.do("POST", "/api/instances/3/start", `{}`), http.StatusConflict, errs.Busy)
 	expectError(t, h.do("DELETE", "/api/instances/3?confirm=1", nil), http.StatusConflict, errs.Busy)
 	// another instance is not affected
-	expect(t, h.do("POST", "/api/instances/4/disk-info", `{}`), http.StatusAccepted, nil)
-
+	var other jobView
+	expect(t, h.do("POST", "/api/instances/4/disk-compact", `{}`), http.StatusAccepted, &other)
 	close(gate)
 	h.waitJob(j.ID, stateIs(stateDone))
+	h.waitJob(other.ID, stateIs(stateDone))
 }
 
 func TestDiskBadRequests(t *testing.T) {
 	h := newHarness(t, nil)
-	for _, kind := range []string{kindDiskInfo, kindDiskTrim, kindDiskCompact} {
-		expectError(t, h.do("POST", "/api/instances/3/"+kind, `{"force":true}`), 400, errs.Usage)
-		expectError(t, h.do("POST", "/api/instances/5/"+kind, `{}`), 400, errs.InvalidArgument)
-	}
+	expectError(t, h.do("POST", "/api/instances/3/disk-compact", `{"force":true}`), 400, errs.Usage)
+	expectError(t, h.do("POST", "/api/instances/5/disk-compact", `{}`), 400, errs.InvalidArgument)
 	h.f.mu.Lock()
 	n := len(h.f.disk)
 	h.f.mu.Unlock()
@@ -136,5 +166,18 @@ func TestHumanBytes(t *testing.T) {
 		if got := humanBytes(in); got != want {
 			t.Errorf("humanBytes(%d) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+func TestReclaimBarJob(t *testing.T) {
+	h := newHarness(t, nil)
+	gate := make(chan struct{})
+	h.f.diskGate = gate
+	defer close(gate)
+	var j jobView
+	expect(t, h.do("POST", "/api/instances/3/disk-reclaim", `{}`), http.StatusAccepted, &j)
+	v := h.waitJob(j.ID, func(v jobView) bool { return v.Progress != nil && v.Progress.Step == "reclaim_compact" })
+	if p := v.Progress; p.Done != 715 || p.Total != 1000 || p.Message != "实例 3 第 5/5 步：正在整理磁盘" || v.State != stateRunning {
+		t.Fatalf("reclaim progress: %+v", p)
 	}
 }

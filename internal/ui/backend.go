@@ -8,15 +8,22 @@ import (
 	"modavd/internal/appproxy"
 	"modavd/internal/emu"
 	"modavd/internal/gamesource"
-	"modavd/internal/root"
 )
 
 // backend is the part of emu.Manager the server uses; tests inject a fake. One backend is built per job (its
 // logger carries the job's messages), plus one for plain requests and one for the instance poller.
 type backend interface {
+	SourcePlayers(context.Context, int) ([]gamesource.Player, error)
+	BrowseSourceApps(context.Context, gamesource.Source, int) ([]emu.ImportApp, error)
 	SourcePackages(context.Context, gamesource.Source) ([]string, error)
-	SourceFiles(context.Context, gamesource.Source, string, string) ([]emu.ResourceEntry, error)
+	SourceApps(context.Context, gamesource.Source, int) ([]emu.ImportApp, error)
+	SourceFiles(context.Context, gamesource.Source, string, string, int) ([]emu.ResourceEntry, error)
+	// EndSourceBrowse says the page stopped browsing a source: an instance started just for it is shut down.
+	EndSourceBrowse(context.Context, gamesource.Source)
 	ImportGames(context.Context, int, gamesource.Source, []emu.ImportGame, func(emu.Progress)) ([]emu.GameImportResult, error)
+	// EstimateImportGames is the time of importing apps from a source, before the user confirms: from the sizes the
+	// listing gave (a local source) or counted on the source (MuMu, LDPlayer).
+	EstimateImportGames(context.Context, int, gamesource.Source, []emu.ImportEstimateGame) (emu.ImportEstimate, error)
 	List(ctx context.Context) (*emu.ListResult, error)
 	Info(ctx context.Context, i int) (*emu.InstanceInfo, error)
 	Create(ctx context.Context, req emu.CreateRequest) (*emu.InstanceInfo, error)
@@ -25,27 +32,35 @@ type backend interface {
 	// FreeIndexes are the indexes a batch create takes; CreateSpaceError its disk check before each instance.
 	FreeIndexes(n int) ([]int, error)
 	CreateSpaceError() error
+	DeviceOptions(ctx context.Context, i int) (*emu.DeviceOptions, error)
 	Update(ctx context.Context, i int, req emu.UpdateRequest) (*emu.UpdateResult, error)
 	PreviewDiagnostics(ctx context.Context, i int) (*emu.DiagnosticsPreview, error)
 	Delete(ctx context.Context, i int) (*emu.DeleteResult, error)
 	// Clone copies a stopped instance into a new one (modavd clone): minutes for a large data disk, so a job.
 	Clone(ctx context.Context, i int, req emu.CloneRequest) (*emu.CloneResult, error)
 	Start(ctx context.Context, i int, opt emu.StartOptions) (*emu.StartResult, error)
+	RestoreBridge(ctx context.Context, i int) (*emu.StartResult, error)
 	Stop(ctx context.Context, i int, opt emu.StopOptions) (*emu.StopResult, error)
+	CheckBridgeRestart(i int) error
 	// StopTargets is what `stop --all` stops: the running or actively creating instances (设置 → 更新 stops them).
 	StopTargets(ctx context.Context) ([]int, error)
 	Check(ctx context.Context, opt emu.CheckOptions) (*emu.CheckResult, error)
 	Shell(ctx context.Context, i int, command string, timeout time.Duration) (*emu.ShellResult, error)
 	InstallAPK(ctx context.Context, i int, apkPath string) (*emu.InstallResult, error)
-	// DiskTrim / DiskInfo / DiskCompact are the data-disk reclaim (modavd disk): trim needs the instance booted,
-	// info works either way, compact needs it shut down.
-	DiskTrim(ctx context.Context, i int) (*emu.DiskTrimResult, error)
-	DiskInfo(ctx context.Context, i int) (*emu.DiskInfoResult, error)
+	// DiskDetails reports the data disk's sizes and sparse attribute of one instance (the overlay and the new
+	// engine's backing), read on demand by the instance page; the list poll never calls it. It reads only the qcow2
+	// header and the host file attributes: no start lock, no qemu-img check.
+	DiskDetails(ctx context.Context, i int) (*emu.DiskDetailsResult, error)
+	// DiskCompact rewrites the data disk of a stopped instance.
 	DiskCompact(ctx context.Context, i int) (*emu.DiskCompactResult, error)
+	// DiskReclaim boots if needed, trims and waits, shuts down, compacts, and
+	// brings a running instance back the same way.
+	DiskReclaim(ctx context.Context, i int, opt emu.DiskReclaimOptions) (*emu.DiskReclaimResult, error)
 	// PlayStore is `modavd playstore <i> <action>`; PlayStoreCheck what it refuses before touching the instance (no
 	// bridge, the root has not got the files ...), quick enough for a request.
 	PlayStore(ctx context.Context, i int, action string) (*emu.PlayStoreResult, error)
 	PlayStoreCheck(i int, action string) error
+	AppRoot(ctx context.Context, i int, action string) (*emu.AppRootStatus, error)
 	// PlayStoreGSFID is `modavd playstore <i> gsfid`: a few seconds on a running instance.
 	PlayStoreGSFID(ctx context.Context, i int) (*emu.PlayStoreGSFIDResult, error)
 	// KernelSU is `modavd ksu <i> install|uninstall|status` plus batch module install/list/remove.
@@ -57,7 +72,7 @@ type backend interface {
 	// GLES32 is `modavd gles32 <i> on|off|status`; GLES32Check what it refuses before touching the instance (no bridge ...).
 	GLES32(ctx context.Context, i int, action string) (*emu.GLES32Result, error)
 	GLES32Check(i int, action string) error
-	// AdbRun is Manager.ADB.Run (the screenshot: exec-out screencap -p with Raw).
+	// AdbRun supports screenshot capture on hosts without ModAVDExtras.
 	AdbRun(ctx context.Context, opt adb.RunOptions, args ...string) adb.Result
 	// Serial is instance i's adb serial in the root's port plan.
 	Serial(i int) string
@@ -74,6 +89,7 @@ type backend interface {
 	BossKeyTargets(ctx context.Context) ([]emu.BossKeyTarget, error)
 	ToggleBossKey(ctx context.Context, key string) (*emu.BossKeyToggle, error)
 	ShowHiddenWindows(ctx context.Context) ([]int, error)
+	ArrangeWindows(ctx context.Context) (int, error)
 }
 
 // managerBackend adapts *emu.Manager.
@@ -93,26 +109,4 @@ func (managerBackend) SuggestAppProxy(ctx context.Context) (*emu.AppProxySuggest
 
 func (managerBackend) ProbeAppProxy(ctx context.Context, server string, withUDP bool) (*emu.AppProxyProbe, error) {
 	return emu.ProbeAppProxy(ctx, server, withUDP)
-}
-
-// RootInfo is what emu fills into ListResult / CheckResult (emu's own helper is unexported); List would cost an adb
-// call per running instance.
-func (b managerBackend) RootInfo() emu.RootInfo {
-	r := b.Root
-	info := emu.RootInfo{
-		RegionalSupported:   root.CurrentPlatform().Windows(),
-		GameImportSupported: root.CurrentPlatform().Windows(),
-		HomepageSupported:   root.CurrentPlatform().Windows(),
-		Root:                r.Dir,
-		SDK:                 r.RuntimeSDK(),
-		LocalSDK:            r.LocalSDKRoot() != "",
-		AdbExe:              r.AdbExe(),
-		AdbServerPort:       r.AdbServerPort(),
-		ScriptAdbServerPort: r.ScriptAdbServerPort(),
-		PortBase:            r.Ports().Base,
-		Version:             r.VersionText(),
-	}
-	build, _ := r.EmulatorBuild()
-	info.SetBuild(build)
-	return info
 }

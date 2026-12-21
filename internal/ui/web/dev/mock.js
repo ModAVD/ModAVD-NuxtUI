@@ -37,7 +37,7 @@ const clone = (o) => JSON.parse(JSON.stringify(o));
 function rootInfo() {
   return {
     root: ROOT, sdk: ROOT + '\\sdk', local_sdk: false, adb_exe: ROOT + '\\sdk\\platform-tools\\adb.exe',
-    adb_server_port: 20050, script_adb_server_port: 20049, game_import_supported: true, homepage_supported: true,
+    adb_server_port: 20050, script_adb_server_port: 20049, game_import_supported: true, homepage_supported: true, arrange_windows_supported: true,
     version: db.ready ? '0.35.0' : '', build: db.ready ? 35 : 0, ...(db.ready ? { build_id: 'mas-35' } : {}),
   };
 }
@@ -60,7 +60,7 @@ function mk(i, title, o = {}) {
     // o.disk: a size the user set (manual); without it 自动扩盘 (256 GB)
     config: { memory_mb: o.mem || 6144, cpu: o.cpu || 6, fps: o.fps || 60, data_partition_gb: o.disk || 256, data_disk_mode: o.disk ? 'manual' : 'auto', resolution: o.resolution || 720, width: o.resolution === 1080 ? 1920 : 1280, height: o.resolution === 1080 ? 1080 : 720, dpi: o.dpi || (o.resolution === 1080 ? 280 : 240), dpi_setting: o.dpi || 0, orientation: o.orientation || 'landscape', app_keepalive: !!o.app_keepalive, sound: o.sound || 'off' },
     initialized, launcher: initialized ? 'µLauncher' : '',
-    renderer: initialized ? (o.sw ? SWIFT : GPU) : '', software_renderer: !!o.sw,
+    renderer: initialized ? (o.sw ? SWIFT : GPU) : '', software_renderer: !!o.sw, gpu_mode: o.gpu || 'host', renderer_stale: !!o.stale,
     path: `${ROOT}\\avd\\mas_${i}.avd`,
     app_proxy: null,
     // the execution bridge (off | pending | installed | unknown) and the Google Play Store's record
@@ -566,7 +566,7 @@ function runDiag(j, kind = j.kind, store = false) {
   // play_store: Google's Play image too, of which only the five files stay
   if (store) stages.push(['downloading', 'Google Play 商店（取自 Android 14 Google Play x86_64 镜像 r14）', 420, 1441, 25], ['downloading', 'Google Play 商店（取自 Android 14 Google Play x86_64 镜像 r14）', 1180, 1441, 27],
     ['extracting', 'Google Play 商店（取自 Android 14 Google Play x86_64 镜像 r14）', 2958, 2958, 0]);
-  if (kind === 'components') ['ModAVD：补全 Google 组件（adb、Android 14 系统镜像）', '已在管理器里同意许可协议。'].forEach((m) => log('info', m, j.id));
+  if (kind === 'components') ['ModAVD：补全 Google 组件（adb、Android 37.0 Google Play 系统镜像）', '已在管理器里同意许可协议。'].forEach((m) => log('info', m, j.id));
   let n = 0;
   const timer = setInterval(() => {
     if (j.state !== 'running') { clearInterval(timer); return; }
@@ -647,7 +647,7 @@ function stopSeq(inst, j, force) {
     if (s.index === inst.index && s.state === 'running' && s.kind === 'start') {
       s.state = 'canceled';
       s.finished_at = iso();
-      s.error = { code: 'canceled', message: '开机被关机打断', advice: '' };
+      s.error = { code: 'canceled', message: '开机被关机打断', advice: '', details: { reason: 'stopped' } };
       emit('job', s);
     }
   }
@@ -897,7 +897,7 @@ function shade(hex, amt) {
   return `rgb(${c(n >> 16)},${c((n >> 8) & 255)},${c(n & 255)})`;
 }
 
-async function screenshot(inst) {
+async function screenshot(inst, format) {
   if (!canvas) { canvas = document.createElement('canvas'); canvas.width = 1280; canvas.height = 720; }
   const g = canvas.getContext('2d');
   const t = now() / 1000;
@@ -916,11 +916,19 @@ async function screenshot(inst) {
     g.strokeStyle = 'rgba(253,239,220,.9)'; g.lineWidth = 4;
     g.beginPath(); g.arc(tap.x, tap.y, 26 + (now() - tap.t) / 30, 0, 7); g.stroke();
   }
+  const headers = { 'Cache-Control': 'no-store' };
+  if (format === 'rgba') {
+    const { width, height } = canvas;
+    return new Response(g.getImageData(0, 0, width, height).data, { headers: {
+      ...headers, 'Content-Type': 'application/octet-stream', 'X-Shot-Width': width,
+      'X-Shot-Height': height, 'X-Shot-Stride': width * 4, 'X-Shot-Rotation': 0,
+    } });
+  }
   // toDataURL encodes on this thread: headless --virtual-time-budget does not wait for toBlob's encoder thread.
   const b64 = atob(canvas.toDataURL('image/png').split(',')[1]);
   const bytes = new Uint8Array(b64.length);
   for (let k = 0; k < b64.length; k++) bytes[k] = b64.charCodeAt(k);
-  return new Blob([bytes], { type: 'image/png' });
+  return new Response(bytes, { headers: { ...headers, 'Content-Type': 'image/png' } });
 }
 
 // ---- HTTP ------------------------------------------------------------------------------------------------------------
@@ -961,12 +969,17 @@ function validate(b, create) {
 
 const runningJobOf = (i) => db.jobs.find((j) => j.index === i && j.state === 'running');
 
+const updateView = {
+  source: 'github', cdk_set: false, github_token_set: false, current_version: 'v0.45.0',
+  latest_version: '', updatable: true, can_install: true, checking: false,
+};
+
 async function handle(url, init) {
   const method = (init.method || 'GET').toUpperCase();
   const p = url.pathname;
   let body = {};
   if (typeof init.body === 'string') { try { body = JSON.parse(init.body); } catch { return errResp('usage', '请求体不是 JSON'); } }
-  await sleep(p.endsWith('/screenshot') ? 40 : 80 + Math.random() * 120);
+  await sleep(p.endsWith('/screenshot') ? 8 : 80 + Math.random() * 120);
 
   if (p === '/api/locale') { // the page's language: the mock stays Chinese (messages {}); a PUT is remembered and echoed
     if (method === 'PUT' && ['auto', 'zh-CN', 'en'].includes(body.preference)) db.localePreference = body.preference;
@@ -980,7 +993,51 @@ async function handle(url, init) {
     }
     return json({ preference: db.theme || 'system', saved: !!db.theme });
   }
-  if (p === '/api/info') return json({ version: '0.1.0', protocol: 1, root: rootInfo() });
+  if (p === '/api/classic-migration-hint' && method === 'POST') {
+    const show = !db.classicMigrationHintSeen;
+    db.classicMigrationHintSeen = true;
+    return json({ show });
+  }
+  if (p === '/api/usage' && method === 'GET') {
+    const instances = list().instances.map(({ index, data_space }) => {
+      const data_bytes = Math.max(0, data_space.host_bytes);
+      return { index, total_bytes: data_bytes + 192 * 2 ** 20, data_bytes, overlay_bytes: 128 * 2 ** 20, other_bytes: 64 * 2 ** 20 };
+    });
+    const instances_bytes = instances.reduce((sum, i) => sum + i.total_bytes, 0);
+    const components_bytes = 5 * 2 ** 30, cache_bytes = 128 * 2 ** 20, logs_bytes = 12 * 2 ** 20;
+    return json({ instances, instances_bytes, components_bytes, cache_bytes, logs_bytes, other_bytes: 0,
+      total_bytes: instances_bytes + components_bytes + cache_bytes + logs_bytes, free_bytes: 400 * 2 ** 30,
+      unreadable: 0, skipped_links: 0 });
+  }
+  if (p === '/api/info') return json({ version: '0.1.0', protocol: 1, root: rootInfo(), bug_report_supported: true });
+  if (p === '/api/update') return json(updateView);
+  if (p === '/api/update/check' && method === 'POST') {
+    await sleep(400);
+    Object.assign(updateView, { checked: true, latest_version: 'v0.46.0', update_available: true });
+    return json(updateView);
+  }
+  if (p === '/api/update/settings' && method === 'POST') {
+    if (body.cdk && /[\s&?#=]/.test(body.cdk)) return errResp('invalid_argument', 'CDK 的格式不对');
+    if (body.github_token && /[^a-zA-Z0-9_]/.test(body.github_token)) return errResp('invalid_argument', 'GitHub token 的格式不对');
+    if ('cdk' in body) updateView.cdk_set = !!body.cdk;
+    if ('github_token' in body) updateView.github_token_set = !!body.github_token;
+    if ('source' in body) updateView.source = body.source;
+    return json(updateView);
+  }
+  if (p === '/api/update/apply' && method === 'POST') {
+    const j = newJob('update', -1);
+    (async () => {
+      for (const progress of [200, 400, 600, 800, 1000]) {
+        step(j, 'downloading', `正在下载：${progress / 10}%`, progress);
+        await sleep(350);
+      }
+      updateView.current_version = updateView.latest_version;
+      updateView.update_available = false;
+      finishJob(j, { message: '已更新到 ' + updateView.current_version });
+      emit('update', updateView);
+    })();
+    return json(j, 202);
+  }
   if (p === '/api/instances' && method === 'GET') return json(list());
   if (p === '/api/instances' && method === 'POST') {
     if ('play_store' in body) return errResp('usage', '新建不带 Google Play 商店（没有 play_store 字段）', '建好后在实例的「更多操作」里补全');
@@ -1050,9 +1107,12 @@ async function handle(url, init) {
     if (db.jobs.some((j) => j.kind === 'collect-info' && j.state === 'running')) return errResp('busy', '收集问题信息正在进行');
     const j = newJob('collect-info', -1); runDiag(j); return json(j, 202);
   }
-  if (p === '/api/diag/recent-instances' && method === 'GET') return json({ instances: [...db.insts.values()].filter(x => x.initialized).map(x => x.index),
-    sizes: Object.fromEntries([...db.insts.values()].filter(x => x.initialized).map(x => [x.index, (x.index + 1) * 3 * 2 ** 20])), shared_bytes: 6 * 2 ** 20, limit_bytes: 0 });
+  if (p === '/api/diag/recent-instances' && method === 'GET') return json({ instances: [...db.insts.values()].filter(x => x.initialized).map(x => x.index) });
   if (p === '/api/diag/report-config' && method === 'GET') return json({ text: `ModAVD mock 配置信息\nroot=${ROOT}` });
+  if (p === '/api/windows/arrange' && method === 'POST') {
+    const count = [...db.insts.values()].filter(x => x.running && x.window).length;
+    return json({ count: count > 1 ? count : 0 });
+  }
   if (p === '/api/check') {
     await sleep(url.searchParams.get('refresh') ? 2400 : 1300);
     return json(checkResult());
@@ -1212,35 +1272,35 @@ async function handle(url, init) {
     const id = 3881793548573364239n + BigInt(i);
     return json({ index: i, decimal: id.toString(), hex: id.toString(16) });
   }
-  if (act === 'disk-info' || act === 'disk-trim' || act === 'disk-compact') {
+  if (act === 'disk-compact') {
     if (busyJob) return errResp('busy', `实例 ${i} 正在${busyJob.kind === 'stop' ? '关机' : '做别的事'}（任务 ${busyJob.id}），等它做完再试`);
     const GB = 2 ** 30;
     const d = (inst._.disk ||= { logical: 64 * GB, onDisk: 12 * GB, alloc: 9.6 * GB });
     const j = newJob(act, i);
-    // like the real job: emu decides by the instance state, so a trim of a stopped instance (or a compact of a running one) fails in the job
-    if (act === 'disk-info') {
-      step(j, 'disk_info', `实例 ${i} 正在查看磁盘占用`, 0);
-      setTimeout(() => {
-        const running = inst.running;
-        finishJob(j, { index: i, overlay: `${inst.path}\\userdata-qemu.img.qcow2`, running, needs_shutdown: running, logical_bytes: d.logical, on_disk_bytes: d.onDisk, cluster_bytes: 65536,
-          ...(running ? {} : { allocated_bytes: Math.round(d.alloc), reclaimable_bytes: Math.max(0, Math.round(d.onDisk - d.alloc)) }) });
-      }, 500);
-    } else if (act === 'disk-trim') {
-      step(j, 'disk_trim', `实例 ${i} 正在触发磁盘回收`, 0);
-      setTimeout(() => {
-        if (inst.status !== 'online') return failJob(j, 'unsupported', `ModAVD 实例 ${i} 没有在运行，请先开机再回收磁盘空间`, '');
-        d.alloc = Math.max(3 * GB, d.alloc - 1.5 * GB);
-        finishJob(j, { index: i, discard_max_bytes: 2 * GB });
-      }, 1800);
-    } else {
-      step(j, 'disk_compact', `实例 ${i} 正在整理磁盘（重写数据盘文件，要几分钟）`, 0);
-      setTimeout(() => {
-        if (inst.running) return failJob(j, 'busy', `ModAVD 实例 ${i} 未关闭，无法整理磁盘`, `先 modavd stop ${i}，关机后再整理`);
-        const before = d.onDisk;
-        d.onDisk = Math.min(before, d.alloc + 0.1 * GB);
-        finishJob(j, { index: i, overlay: `${inst.path}\\userdata-qemu.img.qcow2`, before_on_disk_bytes: Math.round(before), after_on_disk_bytes: Math.round(d.onDisk), freed_bytes: Math.round(before - d.onDisk) });
-      }, 5000);
-    }
+    step(j, 'disk_compact', `实例 ${i} 正在整理磁盘（重写数据盘文件，要几分钟）`, 0);
+    setTimeout(() => {
+      if (inst.running) return failJob(j, 'busy', `ModAVD 实例 ${i} 未关闭，无法整理磁盘`, `先 modavd stop ${i}，关机后再整理`);
+      const before = d.onDisk;
+      d.onDisk = Math.min(before, d.alloc + 0.1 * GB);
+      finishJob(j, { index: i, overlay: `${inst.path}\\userdata-qemu.img.qcow2`, before_on_disk_bytes: Math.round(before), after_on_disk_bytes: Math.round(d.onDisk), freed_bytes: Math.round(before - d.onDisk) });
+    }, 5000);
+    return json(j, 202);
+  }
+  if (act === 'disk-reclaim') {
+    if (busyJob) return errResp('busy', `实例 ${i} 正在${busyJob.kind === 'stop' ? '关机' : '做别的事'}（任务 ${busyJob.id}），等它做完再试`);
+    const wasRunning = !!inst.running;
+    if (wasRunning && !body.yes) return errResp('busy', `实例 ${i} 正开着，要关机整理请先确认`, `确认后会关机，做完按原来的方式开回来`);
+    const GB = 2 ** 30;
+    const d = (inst._.disk ||= { logical: 64 * GB, onDisk: 12 * GB, alloc: 9.6 * GB });
+    const j = newJob(act, i);
+    step(j, 'reclaim_trim', `实例 ${i} 正在回收磁盘空间`, 0);
+    setTimeout(() => {
+      const before = d.onDisk;
+      d.onDisk = Math.min(before, d.alloc + 0.1 * GB);
+      finishJob(j, { index: i, was_running: wasRunning, restarted: wasRunning, stopped: !wasRunning, trim_confirmed: true,
+        discard_max_bytes: 4 * GB,
+        compact: { index: i, overlay: `${inst.path}\\userdata-qemu.img.qcow2`, before_on_disk_bytes: Math.round(before), after_on_disk_bytes: Math.round(d.onDisk), freed_bytes: Math.round(before - d.onDisk), on_disk_delta_bytes: Math.round(d.onDisk - before), skipped: false, reclaim_threshold_bytes: 16 * GB / 1024 } });
+    }, 5000);
     return json(j, 202);
   }
   if (act === 'input') {
@@ -1256,9 +1316,8 @@ async function handle(url, init) {
   if (act === 'screenshot') {
     window.__mockShots[i] = (window.__mockShots[i] || 0) + 1;
     if (inst.status !== 'online') return errResp('busy', `ModAVD 实例 ${i} 没有开机`);
-    if (db.shotfail) return errResp('internal', '截图失败：adb exec-out screencap 退出码 1', '');
-    const blob = await screenshot(inst);
-    return new Response(blob, { status: 200, headers: { 'Content-Type': 'image/png', 'Cache-Control': 'no-store' } });
+    if (db.shotfail || !inst.screencap.shm_ready) return errResp('internal', '取不到画面', '');
+    return screenshot(inst, url.searchParams.get('format'));
   }
   if (act === 'proxy' && method === 'GET') return json(proxyView(inst));
   if (act === 'proxy' && method === 'PUT') {
@@ -1266,7 +1325,9 @@ async function handle(url, init) {
     const s = { ...(inst._.proxy || { enabled: false, server: '', apps: [] }) };
     const notes = [];
     if (body.enabled != null) s.enabled = body.enabled;
-    if (body.server != null || (s.enabled && !s.server)) {
+    if (!s.enabled && body.server === '') {
+      s.server = '';
+    } else if (body.server != null || (s.enabled && !s.server)) {
       if (body.server == null || body.server === 'auto') {
         s.server = 'socks5://10.0.2.2:7890';
         notes.push('代理地址取自Windows 代理设置：127.0.0.1:7890');
