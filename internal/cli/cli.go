@@ -10,27 +10,35 @@
 //	list                                                  emu.ListResult
 //	info <i>                                              emu.InstanceInfo
 //	status <i>                                            StatusResult {index,name,status,running,booted,window,busy,pid,creation,creation_error,creation_log,creation_progress,setup_step,setup_progress,setup_unfinished,serial,adb_address,ports,data_space}
-//	create [--index N] [--title T] [--memory M] [--cpu N] [--data-gb auto|N] [--fps 15|30|60]   emu.InstanceInfo
-//	set <i> [--title T] [--memory M] [--cpu N] [--fps 15|30|60]  emu.UpdateResult (at least one option)
-//	proxy <i> [on|off] [--server URL|auto] [--add P] [--remove P] [--apps P]   emu.AppProxyResult
+//	create [--index N] [--title T] [--memory M] [--cpu N] [--data-gb auto|N] [--fps F]   emu.InstanceInfo
+//	set <i> [--title T] [--memory M] [--cpu N] [--fps F]  emu.UpdateResult (at least one option)
+//	proxy <i> [on|off] [--server URL|auto | --clear] [--add P] [--remove P] [--apps P]   emu.AppProxyResult
 //	proxy <i> test                                        emu.AppProxyTestResult
 //	delete <i> --yes                                      emu.DeleteResult (without --yes: usage error)
 //	clone <i> [--title T]                                 emu.CloneResult {source,instance,copied_bytes}
 //	start <i> [--window|--headless] [--timeout 300] [--launch PKG[/ACTIVITY]]   emu.StartResult (running the other way
 //	                                                      than asked: busy; with --launch the result has "app", and a
 //	                                                      failure to open the app is the exit code of its error:
-//	                                                      app_not_installed 3, timeout 6, app_launch_failed 7)
+//	                                                      app_not_installed 3, timeout 6, app_launch_failed 7;
+//	                                                      app.state, set when ok: launched = no process before, resumed =
+//	                                                      brought back from the background, already-running = package only
+//	                                                      and in front already, no am start sent)
+//	launch <i> <PKG[/ACTIVITY]>                           emu.LaunchResult {instance,app}: opens the app on a running instance,
+//	                                                      never boots (not running: unsupported 4; being started or stopped:
+//	                                                      busy 5); app as with start --launch, same exit codes
 //	stop <i> [--force]                                    emu.StopResult
 //	stop --all [--force]                                  StopAllResult {"results":[StopResult],"failed":[{index,error}]}
 //	check [--memory M]                                    emu.CheckResult (exit 0 even when not ready: see "ready")
 //	components [status]                                   ComponentsStatusResult {"root","components":[emu.ComponentStatus]}
 //	components fetch [--accept-license] [--mirror ID] [--mirror-url URL]... [--keep-downloads]   components.Result
+//	usage                                                 usage.Result (allocated bytes under this root)
 //	report-config [--no-clipboard]                        read-only configuration and installed-game report
-//	collect-info [--out-dir D] [--stage-dir D] ...        read-only diagnostics zip
+//	collect-info [--out-dir D] [--stage-dir D] [--bugreport] ...   read-only diagnostics zip
 //	window <i> show|hide                                  emu.WindowResult
 //	disk <i> trim                                         emu.DiskTrimResult {index,discard_max_bytes}
-//	disk <i> info                                         emu.DiskInfoResult {index,overlay,running,needs_shutdown,logical_bytes,on_disk_bytes?,allocated_bytes?,reclaimable_bytes?}
+//	disk <i> info                                         emu.DiskInfoResult {index,overlay,running,needs_shutdown,logical_bytes,on_disk_bytes?,allocated_bytes?,reclaimable_bytes?,sparse?,backing?}
 //	disk <i> compact                                      emu.DiskCompactResult (host sizes, freed_bytes >= 0, signed on_disk_delta_bytes, skipped, estimate/threshold)
+//	disk <i> reclaim [--yes]                              emu.DiskReclaimResult (boots if off, trims and waits, shuts down, compacts; a running instance needs --yes and comes back the same way)
 //	install <i> <apk>                                     emu.InstallResult
 //	shell <i> [--timeout S] <command...>                  emu.ShellResult
 //	adb <i> [--] <adb args...>                            no envelope: adb's own stdio and exit code
@@ -50,7 +58,8 @@
 // root.Resolve(--root), looked up only by commands that need it, after their arguments were checked.
 //
 // Output. With --json, stdout carries exactly one line, {"ok":true,"data":<result>} or
-// {"ok":false,"error":{"code","message","advice","details"}} (advice/details omitted when empty), and stderr carries NDJSON logs
+// {"ok":false,"error":{"code","message","advice","details"},"data":<partial result>} (advice/details/data omitted when
+// empty), and stderr carries NDJSON logs
 // (logx.JSONSink). Without --json, stdout gets a Chinese summary, errors go to stderr as "错误：…" / "建议：…" lines
 // and logs go to stderr as text (logx.TextSink). Log level Info; --quiet Warn; --verbose Debug (and the cause of an
 // error). adb and mcp never print an envelope (their stdout belongs to adb / the protocol): their errors go to
@@ -65,6 +74,11 @@
 // extracting, verifying and installing are one line each when the stage begins, percent -1 and bytes 0.
 // downloading has no such line: its first line, when the download stage begins, already carries the real percent
 // and bytes, then about one every 2 s, and the line of the finished download. Log lines may gain keys like this one.
+//
+// import-game's log lines carry "progress": {"stage"} too, with as far as known "estimate_seconds" (the estimate step,
+// the line before the transfer), "done_bytes" / "total_bytes" (the current app), "speed" (bytes per second) and
+// "remaining_seconds" (the whole import, only while bytes move). game-apps' data has "estimate_seconds" per app of a
+// local ModAVD source: the time to import that app alone.
 //
 // error.details is optional, with string values only. These additions do not change code/message or Protocol 2.
 // busy reasons: running, locked, starting (stop before qemu exists), stopping (start awaiting shutdown),
@@ -140,8 +154,11 @@ import (
 
 // manager is the part of *emu.Manager the commands use; tests substitute a fake.
 type manager interface {
+	SourcePlayers(context.Context, int) ([]gamesource.Player, error)
 	SourcePackages(context.Context, gamesource.Source) ([]string, error)
-	SourceFiles(context.Context, gamesource.Source, string, string) ([]emu.ResourceEntry, error)
+	SourceApps(context.Context, gamesource.Source, int) ([]emu.ImportApp, error)
+	SourceFiles(context.Context, gamesource.Source, string, string, int) ([]emu.ResourceEntry, error)
+	EndSourceBrowse(context.Context, gamesource.Source)
 	ImportGames(context.Context, int, gamesource.Source, []emu.ImportGame, func(emu.Progress)) ([]emu.GameImportResult, error)
 	List(ctx context.Context) (*emu.ListResult, error)
 	Info(ctx context.Context, i int) (*emu.InstanceInfo, error)
@@ -162,15 +179,18 @@ type manager interface {
 	InstallAPK(ctx context.Context, i int, apkPath string) (*emu.InstallResult, error)
 	Bridge(ctx context.Context, i int, action string) (*emu.BridgeResult, error)
 	PlayStore(ctx context.Context, i int, action string) (*emu.PlayStoreResult, error)
+	AppRoot(ctx context.Context, i int, action string) (*emu.AppRootStatus, error)
 	PlayStoreGSFID(ctx context.Context, i int) (*emu.PlayStoreGSFIDResult, error)
 	KernelSU(ctx context.Context, i int, action string, purge bool) (*emu.KernelSUResult, error)
 	KernelSUModules(ctx context.Context, i int) ([]emu.KernelSUModule, error)
 	KernelSUInstallModules(ctx context.Context, i int, zipPaths []string, restart bool) (*emu.KernelSUModuleInstallResult, error)
 	KernelSURemoveModule(ctx context.Context, i int, id string, restart bool) (*emu.KernelSUModuleRemoveResult, error)
 	GLES32(ctx context.Context, i int, action string) (*emu.GLES32Result, error)
+	LaunchApp(ctx context.Context, i int, t emu.AppTarget) (*emu.LaunchResult, error)
 	DiskTrim(ctx context.Context, i int) (*emu.DiskTrimResult, error)
 	DiskInfo(ctx context.Context, i int) (*emu.DiskInfoResult, error)
 	DiskCompact(ctx context.Context, i int) (*emu.DiskCompactResult, error)
+	DiskReclaim(ctx context.Context, i int, opt emu.DiskReclaimOptions) (*emu.DiskReclaimResult, error)
 	EnsureServers(ctx context.Context) (*emu.ServersResult, error)
 	AppProxy(ctx context.Context, i int) (*emu.AppProxyResult, error)
 	SetAppProxy(ctx context.Context, i int, c appproxy.Change) (*emu.AppProxyResult, error)
@@ -342,7 +362,7 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	if lang := i18n.Current(); !inv.json {
 		raw := inv.cmd != nil && inv.cmd.raw
 		forced := os.Getenv(i18n.EnvVar) != ""
-		if !raw && (inv.cmd == nil || inv.cmd.name != "shell") && (forced || writerIsTerminal(stdout)) {
+		if !raw && (inv.cmd == nil || inv.cmd.name != "shell" && (!inv.cmd.dataOutput || inv.help)) && (forced || writerIsTerminal(stdout)) {
 			stdout = i18n.Writer(stdout, lang)
 		}
 		if !raw && (forced || writerIsTerminal(stderr)) {
@@ -380,7 +400,18 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	if err != nil {
 		if ctx.Err() != nil && errs.CodeOf(err) != errs.Canceled {
 			// Whatever broke after Ctrl+C broke because of it (an adb killed half way ...).
-			err = errs.Wrap(errs.Canceled, err, "已取消")
+			canceled := errs.Wrap(errs.Canceled, err, "已取消")
+			if errs.DetailsOf(err)[errs.BridgeRecovery] == "true" {
+				canceled.WithAdvice(errs.As(err).Advice)
+			}
+			err = canceled
+		}
+		// A partial result (what a canceled import already moved) is shown before the error.
+		if inv.cmd.partial {
+			if data != nil && inv.cmd.human != nil && !out.json {
+				inv.cmd.human(out.stdout, i18n.Localize(i18n.LangOf(out.stdout), data))
+			}
+			return out.fail(err, data)
 		}
 		return out.fail(err)
 	}

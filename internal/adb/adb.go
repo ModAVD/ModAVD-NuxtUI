@@ -23,6 +23,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"modavd/internal/engine"
 	"modavd/internal/errs"
 	"modavd/internal/host"
 	"modavd/internal/logx"
@@ -62,6 +63,11 @@ type Client struct {
 	Log            *logx.Logger
 	Booting        func(serial string) bool
 	OnReregistered func(serial string)
+	// Exec, when set, runs each adb command in place of an adb.exe process (tests: a guest faked inside the test
+	// process, where a process per command costs most of the test). It gets the arguments after adb.exe, writes what
+	// adb would print to stdout and stderr, and returns adb's exit code; ctx ends at the command's timeout. Nil (always,
+	// outside tests) runs Root.AdbExe(). Clients Derive makes keep it.
+	Exec func(ctx context.Context, args []string, stdout, stderr io.Writer) int
 
 	// hooks tracks the OnReregistered runs of this client and of the clients Derive made from it. Nil for a Client
 	// written as a literal, which then shares literalHooks.
@@ -72,10 +78,10 @@ func New(r *root.Root, log *logx.Logger) *Client {
 	return &Client{Root: r, Log: log, hooks: &hookGroup{}}
 }
 
-// Derive is a client on the same root with another logger and OnReregistered (Booting is kept). It shares c's hook
+// Derive is a client on the same root with another logger and OnReregistered (Booting and Exec are kept). It shares c's hook
 // tracking, so WaitHooks on either one also waits for the hooks the other started.
 func (c *Client) Derive(log *logx.Logger, onReregistered func(serial string)) *Client {
-	return &Client{Root: c.Root, Log: log, Booting: c.Booting, OnReregistered: onReregistered, hooks: c.hookGroup()}
+	return &Client{Root: c.Root, Log: log, Booting: c.Booting, OnReregistered: onReregistered, Exec: c.Exec, hooks: c.hookGroup()}
 }
 
 // literalHooks tracks the hooks of clients not made by New or Derive.
@@ -158,6 +164,13 @@ func (c *Client) Env() []string {
 		"ANDROID_AVD_HOME":        c.Root.AvdHome(),
 		"ANDROID_ADB_SERVER_PORT": strconv.Itoa(c.Root.AdbServerPort()),
 		"ANDROID_ADB_LOG_PATH":    ServerLogPath(c.Root),
+	}
+	// Only the pinned local emulator may join this workspace. Disabling
+	// auto-connect alone leaves the mDNS discovery driver running.
+	if c.Root.WorkspaceID() != "" {
+		set["ADB_MDNS"] = "0"
+		set["ADB_USB"] = "0"
+		set["ADB_MDNS_AUTO_CONNECT"] = "0"
 	}
 	for k, v := range root.NoLocalScanEnv {
 		set[k] = v
@@ -449,6 +462,72 @@ func clientFailed(p host.Process) bool {
 	return !ok || code != 0
 }
 
+// RestartServer ends the root's private adb server and starts it again, so the new one loads this process's own adb
+// keys (a new-engine instance that answers "unauthorized" does so because the running server was started by another
+// program, under another account or elevated, with another adbkey: ModAVD/ModAVD#662). kill-server goes through the
+// adb host protocol, which a server owned by an elevated process accepts from an ordinary client. Waits up to
+// serverStopWait for the port to stop answering: a server that is still there then is an error, since EnsureServer
+// would take the old listener for a running server and nothing would have been restarted. Then EnsureServer.
+// Everything the old server knew is gone with it: the instances registered with it must be registered again
+// (RegisterBooted). Returns whether the new server listens. The port plan check comes first, like EnsureServer's: a
+// root whose server ports are the production ones is refused.
+func (c *Client) RestartServer(ctx context.Context) (bool, error) {
+	if err := c.Root.CheckAdbPorts(); err != nil {
+		return false, err
+	}
+	port := c.Root.AdbServerPort()
+	// Only a server that serverListening accepts as this root's is told to stop; a foreign program on the port is a
+	// PortConflict, as everywhere else.
+	up, err := c.serverListening(privateServer, port)
+	if err != nil {
+		return false, err
+	}
+	if up {
+		c.Log.Warnf("结束私有 adb server（端口 %d）并重新启动", port)
+		c.forgetServer(port)
+		res := c.execAdb(ctx, false, nil, killServerTimeout, killServerTimeout, []string{"kill-server"},
+			[]string{"-P", strconv.Itoa(port), "kill-server"})
+		if res.Code != 0 {
+			c.Log.Warnf("adb kill-server 没成功（退出码 %d）: %s", res.Code, res.Out)
+		}
+		if !c.waitServerGone(ctx, port, serverStopWait) {
+			if err := ctx.Err(); err != nil {
+				return false, canceled(ctx)
+			}
+			return false, errs.Newf(errs.Internal,
+				"端口 %d 上的 adb server 在 kill-server 之后 %.0f 秒仍在监听，没有重启", port, serverStopWait.Seconds())
+		}
+	}
+	return c.EnsureServer(ctx, serverStartTimeout)
+}
+
+const (
+	// killServerTimeout: one adb kill-server (the server answers at once; the client only waits for its goodbye).
+	killServerTimeout = 5 * time.Second
+)
+
+// serverStopWait: how long RestartServer waits for the killed server's port to stop answering (a variable so the
+// tests need not wait it out).
+var serverStopWait = 5 * time.Second
+
+// waitServerGone polls until nothing listens on port any more, at most timeout; false when it still does (or ctx
+// ended, or the listener table cannot be read).
+func (c *Client) waitServerGone(ctx context.Context, port int, timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for {
+		up, err := c.listening(port)
+		if err != nil {
+			return false
+		}
+		if !up {
+			return true
+		}
+		if !time.Now().Before(deadline) || !sleepCtx(ctx, listenPoll) {
+			return false
+		}
+	}
+}
+
 // ---- commands ------------------------------------------------------------------------------------------------------
 
 // Result of one adb command. Out is stdout and stderr merged in arrival order (one pipe for both, as AUTO-MAS
@@ -550,6 +629,9 @@ func (c *Client) execAdb(ctx context.Context, raw bool, out io.Writer, limit, ti
 	}
 	tctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
+	if c.Exec != nil {
+		return c.execHook(ctx, tctx, raw, out, args, cmdArgs, timedOut)
+	}
 	cmd := exec.CommandContext(tctx, c.Root.AdbExe(), cmdArgs...)
 	cmd.Env = c.Env()
 	host.HideConsoleCmd(cmd)
@@ -587,7 +669,31 @@ func (c *Client) execAdb(ctx context.Context, raw bool, out io.Writer, limit, ti
 		}
 		return timedOut()
 	}
-	code := cmd.ProcessState.ExitCode()
+	return result(cmd.ProcessState.ExitCode(), raw, out, &stdout, &stderr)
+}
+
+// execHook is execAdb through Client.Exec: the same outputs and the same timeout and cancel results.
+func (c *Client) execHook(ctx, tctx context.Context, raw bool, out io.Writer, args, cmdArgs []string, timedOut func() Result) Result {
+	var stdout, stderr bytes.Buffer
+	var w1, w2 io.Writer = &stdout, &stdout // merged, in order, as one pipe
+	switch {
+	case out != nil:
+		w1, w2 = out, &stderr
+	case raw:
+		w2 = &stderr
+	}
+	code := c.Exec(tctx, cmdArgs, w1, w2)
+	if tctx.Err() != nil {
+		if ctx.Err() != nil {
+			return failed(raw, fmt.Sprintf("adb %s 已取消", strings.Join(args, " ")))
+		}
+		return timedOut()
+	}
+	return result(code, raw, out, &stdout, &stderr)
+}
+
+// result is the Result of an adb run that exited with code (execAdb).
+func result(code int, raw bool, out io.Writer, stdout, stderr *bytes.Buffer) Result {
 	if out != nil {
 		text := strings.TrimSpace(decodeOutput(stderr.Bytes()))
 		return Result{Code: code, Out: text, Stderr: text}
@@ -999,6 +1105,20 @@ func QemuOnAdbPort(r *root.Root, console int) (host.Process, bool) {
 	p, ok := host.FindProcess(pid)
 	if !ok || !isQemuProcessName(p.Name) {
 		return host.Process{}, false
+	}
+	// A package registration names the ports. Only SDK launchers use QEMU arguments.
+	switch engine.InstanceLauncher(r.InstanceMeta(i)) {
+	case engine.NoLauncher:
+		return host.Process{}, false
+	case engine.LaunchPackage:
+		rt, ok := NextRuntimeOf(r, p, i)
+		if !ok || (rt.Console != 0 && rt.Console != console) || (rt.Adb != 0 && rt.Adb != console+1) {
+			return host.Process{}, false
+		}
+		if !qemuListenerUnchanged(p, console+1) {
+			return host.Process{}, false
+		}
+		return p, true
 	}
 	cmdline, err := p.CommandLine()
 	if err != nil || !qemuArgsMatch(cmdline, console, root.AvdName(i)) || !QemuBelongsTo(r, p, i) {

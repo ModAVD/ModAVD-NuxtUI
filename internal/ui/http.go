@@ -14,6 +14,7 @@ import (
 
 	"modavd/internal/errs"
 	"modavd/internal/root"
+	"modavd/internal/usage"
 )
 
 // maxJSONBody: every JSON request body is a handful of fields.
@@ -24,10 +25,12 @@ func (s *server) routes() {
 	m.HandleFunc("/", s.handleStatic)
 	m.HandleFunc("/api/", s.handleNoAPI)
 	m.HandleFunc("GET /api/info", s.handleInfo)
+	m.HandleFunc("GET /api/usage", s.handleUsage)
 	m.HandleFunc("GET /api/locale", s.handleLocale)
 	m.HandleFunc("PUT /api/locale", s.handleSetLocale)
 	m.HandleFunc("GET /api/theme", s.handleTheme)
 	m.HandleFunc("PUT /api/theme", s.handleSetTheme)
+	m.HandleFunc("POST /api/classic-migration-hint", s.handleClassicMigrationHint)
 	m.HandleFunc("GET /api/instances", s.handleList)
 	m.HandleFunc("POST /api/instances", s.handleCreate)
 	m.HandleFunc("GET /api/instances/{i}", s.handleGet)
@@ -38,13 +41,18 @@ func (s *server) routes() {
 	m.HandleFunc("POST /api/instances/{i}/stop", s.handleStop)
 	m.HandleFunc("GET /api/game-sources", s.handleGameList)
 	m.HandleFunc("POST /api/game-sources/browse", s.handleGameBrowse)
+	m.HandleFunc("POST /api/game-sources/browse/end", s.handleGameBrowseEnd)
+	m.HandleFunc("POST /api/game-sources/estimate", s.handleGameEstimate)
 	m.HandleFunc("POST /api/instances/{i}/import-game", s.handleGameImport)
 	m.HandleFunc("POST /api/instances/{i}/install", s.handleInstall)
-	m.HandleFunc("POST /api/instances/{i}/disk-info", s.handleDiskInfo)
-	m.HandleFunc("POST /api/instances/{i}/disk-trim", s.handleDiskTrim)
+	m.HandleFunc("GET /api/instances/{i}/device-options", s.handleDeviceOptions)
+	m.HandleFunc("GET /api/instances/{i}/disk", s.handleDiskInfo)
 	m.HandleFunc("POST /api/instances/{i}/disk-compact", s.handleDiskCompact)
+	m.HandleFunc("POST /api/instances/{i}/disk-reclaim", s.handleDiskReclaim)
 	m.HandleFunc("POST /api/instances/{i}/resume", s.handleResumeCreate)
 	m.HandleFunc("POST /api/instances/{i}/clone", s.handleClone)
+	m.HandleFunc("GET /api/instances/{i}/app-root", s.handleAppRootStatus)
+	m.HandleFunc("POST /api/instances/{i}/app-root", s.handleAppRoot)
 	m.HandleFunc("POST /api/instances/{i}/playstore-install", s.handlePlayStore("install"))
 	m.HandleFunc("POST /api/instances/{i}/playstore-uninstall", s.handlePlayStore("uninstall"))
 	m.HandleFunc("GET /api/instances/{i}/playstore-gsfid", s.handlePlayStoreGSFID)
@@ -53,19 +61,39 @@ func (s *server) routes() {
 	m.HandleFunc("GET /api/instances/{i}/ksu-modules", s.handleKernelSUModules)
 	m.HandleFunc("POST /api/instances/{i}/ksu-modules/install", s.handleKernelSUModuleInstall)
 	m.HandleFunc("POST /api/instances/{i}/ksu-modules/remove", s.handleKernelSUModuleRemove)
+	m.HandleFunc("POST /api/instances/{i}/bridge-restore", s.handleRestoreBridge)
 	m.HandleFunc("POST /api/instances/{i}/gles32-on", s.handleGLES32("on"))
 	m.HandleFunc("POST /api/instances/{i}/gles32-off", s.handleGLES32("off"))
 	m.HandleFunc("POST /api/instances/{i}/input", s.handleInput)
 	m.HandleFunc("GET /api/instances/{i}/screenshot", s.handleScreenshot)
 	m.HandleFunc("GET /api/instances/{i}/log", s.handleLog)
 	m.HandleFunc("GET /api/instances/{i}/proxy", s.handleProxyGet)
+	m.HandleFunc("GET /api/instances/{i}/keymap", s.handleKeymapGet)
+	m.HandleFunc("PUT /api/instances/{i}/keymap", s.handleKeymapWrite)
+	m.HandleFunc("GET /api/instances/{i}/keymap/capabilities", s.handleKeymapCapabilities)
+	m.HandleFunc("POST /api/instances/{i}/keymap/vendor-preview", s.handleKeymapVendorPreview)
+	m.HandleFunc("POST /api/instances/{i}/keymap/vendor-draft", s.handleKeymapVendorDraft)
+	m.HandleFunc("POST /api/instances/{i}/keymap/import", s.handleKeymapWrite)
+	m.HandleFunc("POST /api/instances/{i}/keymap/replace", s.handleKeymapWrite)
+	m.HandleFunc("POST /api/instances/{i}/keymap/undo-replace", s.handleKeymapWrite)
+	m.HandleFunc("POST /api/instances/{i}/keymap/restore-v1", s.handleKeymapWrite)
+	m.HandleFunc("GET /api/instances/{i}/keymap/export", s.handleKeymapExport)
+	m.HandleFunc("POST /api/keymap/draft-export", s.handleKeymapDraftExport)
+	m.HandleFunc("POST /api/keymap/native-preview", s.handleKeymapNativePreview)
+	m.HandleFunc("POST /api/keymap/ldplayer-macro-preview", s.handleKeymapMacroPreview)
+	m.HandleFunc("POST /api/keymap/vendor-preview", s.handleKeymapVendorPreview)
+	m.HandleFunc("GET /api/keymap/vendor-sources", s.handleKeymapVendorSources)
 	m.HandleFunc("PUT /api/instances/{i}/proxy", s.handleProxyPut)
 	m.HandleFunc("GET /api/instances/{i}/packages", s.handleProxyPackages)
 	m.HandleFunc("GET /api/proxy/suggest", s.handleProxySuggest)
 	m.HandleFunc("POST /api/proxy/probe", s.handleProxyProbe)
 	m.HandleFunc("POST /api/open", s.handleOpen)
 	m.HandleFunc("POST /api/window/open", s.handleWindowOpen)
+	m.HandleFunc("POST /api/window", s.handleWindow)
+	m.HandleFunc("POST /api/windows/arrange", s.handleArrangeWindows)
 	m.HandleFunc("GET /api/components", s.handleComponents)
+	m.HandleFunc("GET /api/components/legacy", s.handleLegacyComponents)
+	m.HandleFunc("POST /api/components/prune-legacy", s.handlePruneLegacyComponents)
 	m.HandleFunc("GET /api/components/license", s.handleComponentLicense)
 	m.HandleFunc("GET /api/components/source", s.handleComponentSource)
 	m.HandleFunc("PUT /api/components/source", s.handleComponentSource)
@@ -90,6 +118,42 @@ func (s *server) routes() {
 	m.HandleFunc("POST /api/update/handoff/take", s.handleUpdateHandoffTake)
 	m.HandleFunc("POST /api/update/handoff/receive", s.handleUpdateHandoffReceive)
 	s.mux = m
+}
+
+func (s *server) handleUsage(w http.ResponseWriter, r *http.Request) {
+	result, err := usage.Scan(r.Context(), s.root)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, result)
+}
+
+// handleWindow restores the existing manager window, or opens one when the
+// command line is asking an already-running manager to show itself.
+func (s *server) handleWindow(w http.ResponseWriter, _ *http.Request) {
+	s.toggleMu.Lock()
+	defer s.toggleMu.Unlock()
+	if s.windowClosing {
+		// Exiting (an update hand-off reopens the manager): a window started now would only
+		// race the exit, and its page would outlive the server.
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	found, err := s.managerWindows(false)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	if found {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if _, err := s.openTrackedManagerWindow(s.base + "?t=" + s.token); err != nil {
+		writeError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // ServeHTTP applies the checks every request goes through, then routes.

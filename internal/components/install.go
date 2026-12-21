@@ -90,6 +90,9 @@ func (f *fetcher) install(ctx context.Context, c root.SDKComponent, zipPath stri
 		return "", canceled(ctx)
 	}
 	if f.darwin() {
+		if err := writeSDKReceipt(ctx, c, extracted, f.sdkLicenses[c.LicenseID]); err != nil {
+			return "", err
+		}
 		if err := f.platformPaths(); err != nil {
 			return "", err
 		}
@@ -100,9 +103,9 @@ func (f *fetcher) install(ctx context.Context, c root.SDKComponent, zipPath stri
 	return f.place(c, extracted)
 }
 
-// installPlayStore is install for the Google Play Store (root.PlayStoreComponent): the five files are taken out of
+// installPlayStore is install for the Google Play Store (root.PlayStoreComponent): the pinned files are taken out of
 // the Play image's zip into sdk\.staging\<id> (playStoreFromZip) and go into place like a component's directory; the
-// unpacked 3 GB image is gone by then, and fetch deletes the zip afterwards (unless KeepDownloads), so only the five
+// unpacked 3 GB image is gone by then, and fetch deletes the zip afterwards (unless KeepDownloads), so only the pinned
 // files stay.
 func (f *fetcher) installPlayStore(ctx context.Context, c root.SDKComponent, zipPath string) (setAside string, err error) {
 	staging, out, err := f.playStoreStaging(c)
@@ -116,7 +119,7 @@ func (f *fetcher) installPlayStore(ctx context.Context, c root.SDKComponent, zip
 	return f.finishPlayStore(ctx, c, out, PlayStoreFromDownload)
 }
 
-// playStoreStaging is a fresh sdk\.staging\<id> and the directory in it the five files are gathered in.
+// playStoreStaging is a fresh sdk\.staging\<id> and the directory in it the pinned files are gathered in.
 func (f *fetcher) playStoreStaging(c root.SDKComponent) (staging, out string, err error) {
 	if f.darwin() {
 		if err := f.platformPaths(); err != nil {
@@ -125,25 +128,27 @@ func (f *fetcher) playStoreStaging(c root.SDKComponent) (staging, out string, er
 	}
 	staging = filepath.Join(f.stagingRoot(), c.ID)
 	f.removeStaging(staging)
-	out = filepath.Join(staging, root.PlayStoreDir)
+	out = c.Dir(staging)
 	if err := os.MkdirAll(out, 0o755); err != nil {
 		return "", "", errs.Wrap(errs.Internal, err, "建不了 "+out+"："+err.Error())
 	}
 	return staging, out, nil
 }
 
-// playStoreFromZip takes the five files out of the Play image's zip into out: only the system image is unpacked, to
+// playStoreFromZip takes the pinned files out of the Play image's zip into out: only the system image is unpacked, to
 // staging\system.img, read without mounting anything (playStoreExtract checks each file's size and SHA-256) and
 // deleted again, whether that worked or not.
 func (f *fetcher) playStoreFromZip(ctx context.Context, c root.SDKComponent, zipPath, staging, out string) error {
-	member := playstore.CurrentProfile().ImageMember
+	profile := playstore.CurrentProfile()
+	files := playStoreFiles
+	member := profile.ImageMember
 	f.where = "从 " + filepath.Base(zipPath) + " 解出 " + member
 	img := filepath.Join(staging, "system.img")
-	err := f.extractMember(ctx, c, zipPath, member, img)
+	err := f.extractMember(ctx, c, zipPath, profile, img)
 	if err == nil {
 		f.where = "从 system.img 取出 Google Play 商店的文件"
 		f.say("  从系统镜像里取出商店、Play 服务、GSF、合作伙伴设置…")
-		if xerr := playStoreExtract(img, playStoreFiles, out); xerr != nil {
+		if xerr := playStoreExtract(img, files, out); xerr != nil {
 			err = rejected("从 Google Play 版系统镜像里取商店的文件失败：%v", xerr)
 		}
 	}
@@ -154,7 +159,7 @@ func (f *fetcher) playStoreFromZip(ctx context.Context, c root.SDKComponent, zip
 }
 
 // finishPlayStore writes out's source.properties (with where the files came from), checks out as a whole (Complete:
-// every pin and the revision) and moves it into sdk\playstore.
+// every pin and the revision) and moves it into the component directory.
 func (f *fetcher) finishPlayStore(ctx context.Context, c root.SDKComponent, out, source string) (setAside string, err error) {
 	if f.darwin() {
 		if err := f.platformPaths(); err != nil {
@@ -184,7 +189,8 @@ func (f *fetcher) finishPlayStore(ctx context.Context, c root.SDKComponent, out,
 
 // extractMember unpacks the one entry name of zipPath to dest (refused like extract's entries: encrypted, another
 // method, a size that does not match).
-func (f *fetcher) extractMember(ctx context.Context, c root.SDKComponent, zipPath, name, dest string) error {
+func (f *fetcher) extractMember(ctx context.Context, c root.SDKComponent, zipPath string, profile playstore.Profile, dest string) error {
+	name := profile.ImageMember
 	zr, err := zip.OpenReader(zipPath)
 	if err != nil {
 		return rejected("压缩包打不开：%v", err)
@@ -211,7 +217,7 @@ func (f *fetcher) extractMember(ctx context.Context, c root.SDKComponent, zipPat
 	}
 	if f.darwin() {
 		if member.Name != name || !member.Mode().IsRegular() ||
-			member.UncompressedSize64 != uint64(playstore.CurrentProfile().ImageMemberSize) {
+			member.UncompressedSize64 != uint64(profile.ImageMemberSize) {
 			return rejected("压缩包里的 %s 类型、路径或大小与组件清单不符", name)
 		}
 	}
@@ -298,14 +304,26 @@ func (f *fetcher) checkStaged(c root.SDKComponent, staging string) error {
 		}
 	}
 	props := filepath.Join(extracted, "source.properties")
+	wroteProps := false
 	if _, err := os.Lstat(props); errors.Is(err, os.ErrNotExist) {
 		if err := os.WriteFile(props, []byte(c.Properties), 0o644); err != nil {
 			return errs.Wrap(errs.Internal, err, "写不了 "+props+"："+err.Error())
 		}
 		f.say("  压缩包里没有 source.properties，已补写")
+		wroteProps = true
 	}
 	if !c.Complete(extracted) {
 		return rejected("解压后的关键文件或版本校验失败：%s", c.FetchName)
+	}
+	// The files Complete must not hash (they can be gigabytes) are checked once,
+	// here, after unpacking. A source.properties fetch wrote itself cannot match
+	// the archive's pin.
+	skip := ""
+	if wroteProps {
+		skip = "source.properties"
+	}
+	if bad := c.UnpackedHashMismatch(extracted, skip); bad != "" {
+		return rejected("解压后的 %s 和钉住的 SHA-256 不一致：%s", c.FetchName, bad)
 	}
 	return nil
 }
@@ -315,11 +333,24 @@ func (f *fetcher) checkStaged(c root.SDKComponent, staging string) error {
 // deflate are refused, an entry is never written twice, and the files get the zip's times (DOS fields, local time,
 // as the script sets them).
 func (f *fetcher) extract(ctx context.Context, c root.SDKComponent, zipPath, staging string) error {
-	zr, err := zip.OpenReader(zipPath)
+	file, err := os.Open(zipPath)
 	if err != nil {
 		return rejected("压缩包打不开：%v", err)
 	}
-	defer zr.Close()
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return rejected("压缩包打不开：%v", err)
+	}
+	if f.darwin() {
+		if err := verifySDKArchive(ctx, c, file, info); err != nil {
+			return err
+		}
+	}
+	zr, err := zip.NewReader(file, info.Size())
+	if err != nil {
+		return rejected("压缩包打不开：%v", err)
+	}
 	prefix := strings.TrimRight(c.ArchiveRoot, "/") + "/"
 	total := int64(0)
 	if f.darwin() && len(zr.File) > 20000 {
@@ -399,6 +430,12 @@ func (f *fetcher) extract(ctx context.Context, c root.SDKComponent, zipPath, sta
 		}
 		if when, ok := dosTime(e.ModifiedDate, e.ModifiedTime); ok {
 			os.Chtimes(dest, time.Time{}, when)
+		}
+	}
+	if f.darwin() {
+		after, err := file.Stat()
+		if err != nil || !sameSDKFile(info, after) {
+			return rejected("解压期间 SDK 归档发生变化：%s", c.ID)
 		}
 	}
 	m.finish(done)

@@ -2,10 +2,11 @@
   "\n开机失败时的客体现场: %v": "\nGuest state at the time of the start failure: %v",
   "%s 不接受参数，收到了: %s": "%s takes no arguments, got: %s",
   "%v\n错误码: %v": "%v\nError code: %v",
-  "MCP 服务已启动（modavd %s），等待客户端请求": "MCP server started (modavd %s), waiting for client requests",
+  "MCP 服务已启动（%s %s），等待客户端请求": "MCP server started (%s %s), waiting for client requests",
   "MCP 服务没有设置实例管理器（NewManager）": "The MCP server has no instance manager set (NewManager)",
   "MCP 服务被中止": "MCP server was aborted",
   "MCP 消息编码失败: %v": "Failed to encode MCP message: %v",
+  "ModAVD 正在更新，MCP 服务退出；客户端重新连接后用的就是新版": "ModAVD is updating, MCP server exiting; the client gets the new version when it reconnects",
   "apk_path 不能为空": "apk_path cannot be empty",
   "apk_path 必须是宿主机上的绝对路径: %s": "apk_path must be an absolute path on the host: %s",
   "command 不能为空": "command cannot be empty",
@@ -31,7 +32,7 @@
   "工具没有返回结果": "The tool returned no result",
   "工具结果无法编码成 JSON": "The tool result cannot be encoded as JSON",
   "已取消": "Canceled",
-  "收到的消息不是合法 JSON，已回复解析错误: %s": "The received message is not valid JSON; replied with a parse error: %s",
+  "收到的消息不是合法 JSON，已回复解析错误": "The received message is not valid JSON; replied with a parse error",
   "新建中 %d%%：%s": "Creating %d%%: %s",
   "没有要改的选项：title、memory_mb、cpu、fps、resolution、dpi、orientation、data_partition_gb、data_disk_auto、sound、app_keepalive 至少给一项": "No option to change: give at least one of title, memory_mb, cpu, fps, resolution, dpi, orientation, data_partition_gb, data_disk_auto, sound, app_keepalive",
   "没有要改的：enabled、server、apps、add_apps、remove_apps 至少给一项": "Nothing to change: give at least one of enabled, server, apps, add_apps, remove_apps",
@@ -43,5 +44,6 @@
   "请求 id %s 还在处理中又收到同一个 id，已拒绝": "Received the same request id %s again while it is still being handled; rejected",
   "读取标准输入失败": "Failed to read stdin",
   "调用工具 %s（请求 %s）": "Calling tool %s (request %s)",
-  "还有请求 %.0f 秒内没做完，取消它们后退出": "Some requests did not finish within %.0f s; canceling them and exiting"
+  "还有请求 %.0f 秒内没做完，取消它们后退出": "Some requests did not finish within %.0f s; canceling them and exiting",
+  "未知引擎 %q（只能是 classic 或 next）": "Unknown engine %q (must be classic or next)"
 }

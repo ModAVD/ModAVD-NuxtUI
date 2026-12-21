@@ -154,8 +154,9 @@ func (s *server) runShotRotation(i int, e *shotEntry, r *shotRotation) {
 
 func (e *shotEntry) invalidateShotRotation() {
 	e.rotationRevision++
-	if e.src == shotSourceShm {
-		e.data = nil
+	e.full.data = nil
+	for _, shot := range e.thumbnails {
+		shot.data = nil
 	}
 }
 

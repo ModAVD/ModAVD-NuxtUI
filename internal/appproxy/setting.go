@@ -10,6 +10,10 @@ import (
 // MetaKey is the key of an instance's setting in mas-avd.json (instances.<i>.appProxy).
 const MetaKey = "appProxy"
 
+// PackagesMetaKey is the key of the app list the proxy dialog shows for an instance that is off
+// (instances.<i>.appProxyPackages). It is the user's installed apps: problem packs leave it out.
+const PackagesMetaKey = "appProxyPackages"
+
 // Setting is an instance's per-app proxy as modavd keeps it. Server is as the guest reaches the proxy, with its kind
 // (socks5://10.0.2.2:7890). Off keeps the address and the list for next time.
 type Setting struct {
@@ -42,7 +46,7 @@ const Auto = "auto"
 // Change is an edit of a Setting, from the command line, MCP or the manager window. Nil fields stay as they are.
 type Change struct {
 	Enabled *bool
-	Server  *string   // a proxy address as typed on the host, or Auto
+	Server  *string   // a proxy address, Auto, or "" to clear while off
 	Apps    *[]string // the whole list
 	Add     []string
 	Remove  []string
@@ -70,7 +74,9 @@ func (s Setting) Apply(c Change, auto Resolver) (Setting, []string, error) {
 		a := Auto
 		server = &a
 	}
-	if server != nil {
+	if server != nil && *server == "" {
+		out.Server = ""
+	} else if server != nil {
 		v := strings.TrimSpace(*server)
 		if strings.EqualFold(v, Auto) {
 			if auto == nil {

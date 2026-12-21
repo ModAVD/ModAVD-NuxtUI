@@ -9,6 +9,7 @@ import (
 
 	"modavd/internal/avd"
 	"modavd/internal/emu"
+	"modavd/internal/engine"
 	"modavd/internal/errs"
 )
 
@@ -248,6 +249,39 @@ func mustParse(t *testing.T, args ...string) *invocation {
 	return inv
 }
 
+// TestBuildCreateRequestDefaultEngine: a new instance is the new engine; classic is a usage error, and an empty --engine is
+// as good as none.
+func TestBuildCreateRequestDefaultEngine(t *testing.T) {
+	withFakeMemory(t)
+	for _, args := range [][]string{{"create"}, {"create", "--engine", ""}, {"create", "--engine", "next"}} {
+		req, err := buildCreateRequest(mustParse(t, args...))
+		if err != nil || req.Engine != engine.Next {
+			t.Errorf("%v: engine %q, %v", args, req.Engine, err)
+		}
+	}
+	if _, err := buildCreateRequest(mustParse(t, "create", "--engine", "classic")); errs.CodeOf(err) != errs.Usage {
+		t.Errorf("classic: %v", err)
+	}
+}
+
+// not given stays nil (the back end picks plaintext where supported); an explicit encrypted must survive as a value.
+func TestBuildCreateRequestDataEncryption(t *testing.T) {
+	withFakeMemory(t)
+	req, err := buildCreateRequest(mustParse(t, "create"))
+	if err != nil || req.DataEncryption != nil {
+		t.Fatalf("not given: %v %v", req.DataEncryption, err)
+	}
+	for _, v := range []string{"encrypted", "none"} {
+		req, err = buildCreateRequest(mustParse(t, "create", "--data-encryption", v))
+		if err != nil || req.DataEncryption == nil || *req.DataEncryption != v {
+			t.Fatalf("%s: %v %v", v, req.DataEncryption, err)
+		}
+	}
+	if _, err = buildCreateRequest(mustParse(t, "create", "--data-encryption", "x")); errs.CodeOf(err) != errs.InvalidArgument {
+		t.Fatalf("bogus: %v", err)
+	}
+}
+
 func TestBuildCreateRequest(t *testing.T) {
 	withFakeMemory(t)
 	req, err := buildCreateRequest(mustParse(t, "create"))
@@ -284,6 +318,31 @@ func TestBuildCreateRequest(t *testing.T) {
 	}
 	if _, err := buildCreateRequest(mustParse(t, "create", "--memory", "lots")); errs.CodeOf(err) != errs.InvalidArgument {
 		t.Errorf("--memory lots: %v", err)
+	}
+}
+
+// TestBuildCreateRequestEngine: --engine is parsed on create (the preview
+// variable does not gate it), a host that cannot run it refuses it, and it is
+// not allowed with --resume.
+func TestBuildCreateRequestEngine(t *testing.T) {
+	t.Setenv(engine.PreviewEnv, "")
+	if _, err := buildCreateRequest(mustParse(t, "create", "--engine", "bogus")); errs.CodeOf(err) != errs.InvalidArgument {
+		t.Errorf("unknown engine: %v", err)
+	}
+	if _, hostOK := engine.For(engine.Next); hostOK {
+		req, err := buildCreateRequest(mustParse(t, "create", "--engine", "next"))
+		if err != nil || req.Engine != engine.Next {
+			t.Fatalf("--engine next without the preview variable: %+v %v", req, err)
+		}
+	} else if _, err := buildCreateRequest(mustParse(t, "create", "--engine", "next")); errs.CodeOf(err) != errs.Unsupported {
+		t.Errorf("--engine next on this host: %v", err)
+	}
+	t.Setenv(engine.PreviewEnv, "1")
+	if req, err := buildCreateRequest(mustParse(t, "create", "--engine", "next")); err != nil || req.Engine != engine.Next {
+		t.Errorf("--engine next with the preview variable: %+v %v", req, err)
+	}
+	if _, err := buildCreateRequest(mustParse(t, "create", "--resume", "3", "--engine", "next")); errs.CodeOf(err) != errs.Usage {
+		t.Errorf("--resume --engine: %v", err)
 	}
 }
 
@@ -377,6 +436,27 @@ func TestBuildCreateRequestDataDisk(t *testing.T) {
 	}
 }
 
+func TestE12StatusPendingGrowth(t *testing.T) {
+	var b strings.Builder
+	d := &emu.DataGrowth{State: "pending", ActualBytes: 16 << 30, TargetGB: 32, Message: "数据盘待扩容：当前 16.0 GB，目标 32 GB", Advice: "空间不足"}
+	s := statusOf(&emu.InstanceInfo{Index: 6, Status: emu.StatusOnline, DataGrowth: d})
+	formatStatus(&b, s)
+	if s.DataGrowth != d || !strings.Contains(b.String(), d.Message) || !strings.Contains(b.String(), d.Advice) {
+		t.Fatalf("lost pending data disk growth: %+v, %q", s.DataGrowth, b.String())
+	}
+}
+
+func TestE12StatusGuestGrowth(t *testing.T) {
+	var b strings.Builder
+	d := &emu.DataGrowth{State: "guest_limited", TargetGB: 32, ActualBytes: 32 << 30, DeviceBytes: 32 << 30,
+		GuestBytes: 32614907904, GuestLimitBytes: 32614907904, Message: "客体文件系统目前只能扩到 30.375 GiB，目标 32 GiB", Advice: "已暂停自动重试"}
+	s := statusOf(&emu.InstanceInfo{Index: 6, Status: emu.StatusOffline, DataGrowth: d})
+	formatStatus(&b, s)
+	if s.DataGrowth != d || !strings.Contains(b.String(), d.Message) || !strings.Contains(b.String(), d.Advice) {
+		t.Fatalf("lost guest limit: %+v, %q", s.DataGrowth, b.String())
+	}
+}
+
 func TestFormatDataSpace(t *testing.T) {
 	var b strings.Builder
 	formatStatus(&b, &StatusResult{Index: 3, Status: emu.StatusOffline, DataSpace: emu.DataSpace{State: "low",
@@ -435,7 +515,7 @@ func TestCommandTable(t *testing.T) {
 		if c.run == nil || c.summary == "" {
 			t.Errorf("%s: missing run or summary", c.name)
 		}
-		if !c.raw && c.human == nil {
+		if !c.raw && !c.dataOutput && c.human == nil {
 			t.Errorf("%s: no human formatter", c.name)
 		}
 		for _, f := range c.flags {

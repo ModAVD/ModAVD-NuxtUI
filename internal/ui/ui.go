@@ -3,7 +3,7 @@
 //
 // One server manages one root. Every request must carry our own Host (127.0.0.1 or localhost with our port), so a
 // DNS-rebound name never reaches the API; /api/* also needs the login cookie and, unless GET, our own Origin. Long
-// operations (create, start, stop, install, disk-info / disk-trim / disk-compact) run as jobs and report through the event stream (/api/events). The manager
+// operations (create, start, stop, install, disk-compact) run as jobs and report through the event stream (/api/events). The manager
 // boots instances with their window only and has no restart: headless boots, and switching between the two, are not
 // its to do (the CLI boots headless; a running instance is never switched).
 //
@@ -53,6 +53,13 @@ type StartRefusedError struct {
 func (e *StartRefusedError) Error() string { return e.Err.Error() }
 func (e *StartRefusedError) Unwrap() error { return e.Err }
 
+// Desktop is an optional window host supplied by the GUI entry point.
+// Open presents an existing window or creates one for the local manager.
+type Desktop interface {
+	Open(pageURL string) (*Window, error)
+	Close() error
+}
+
 // Options of Run.
 type Options struct {
 	Root *root.Root
@@ -60,9 +67,10 @@ type Options struct {
 	Log *logx.Logger
 	// Addr to listen on, "127.0.0.1:<port>"; "" = "127.0.0.1:0" (a free port).
 	Addr string
-	// OpenWindow opens the page after listening: Edge app mode on Windows, the
-	// default browser on macOS, or Chrome app mode when ChromeWindow is set.
+	// OpenWindow opens the manager after listening. Desktop overrides the
+	// platform defaults for initial launch, subsequent opens and shutdown.
 	OpenWindow bool
+	Desktop    Desktop
 	// ChromeWindow uses Chrome's app mode on macOS instead of its default browser.
 	ChromeWindow bool
 	// Dev also serves web/dev/ (the page's mock backend).
@@ -134,7 +142,7 @@ type server struct {
 	dev        bool
 	files      map[string]*staticFile
 	openPath   func(path string) error
-	frame      func(rootDir, serial string) (sharedFrame, error)
+	frame      func(rootDir, serial string, format uint32, reuse func(sharedFrame) bool) (sharedFrame, error)
 	launch     func(url string) (*Window, error)
 	removeOld  func(log *logx.Logger)
 	mux        *http.ServeMux
@@ -182,6 +190,11 @@ type server struct {
 
 	trayStopped    bool                                      // protected by toggleMu
 	managerWindows func(toggle bool) (found bool, err error) // queries the Edge profile, never a launch PID
+	closeWindow    func() error
+	windowPID      uint32          // Wails child process, when the current manager window uses it
+	windowDone     <-chan struct{} // closed when that child exits
+	windowMu       sync.Mutex
+	windowClosing  bool // protected by toggleMu: the manager is exiting, no window opens any more
 }
 
 func newServer(opt Options) (*server, error) {
@@ -259,6 +272,7 @@ func newServer(opt Options) (*server, error) {
 		frame:      shmFrame,
 
 		managerWindows:      func(toggle bool) (bool, error) { return changeManagerWindows(opt.Root.Dir, toggle) },
+		closeWindow:         func() error { return closeManagerWindows(opt.Root.Dir) },
 		readDisplayRotation: watchDisplayRotation,
 	}
 	if s.openPath == nil {
@@ -274,6 +288,28 @@ func newServer(opt Options) (*server, error) {
 				return launchServerWindow(u, rootDir, dev, lg)
 			}
 		}
+	}
+	s.managerWindows = func(toggle bool) (bool, error) {
+		s.windowMu.Lock()
+		pid := s.windowPID
+		s.windowMu.Unlock()
+		if pid != 0 {
+			return changeWailsWindows(pid, toggle)
+		}
+		return changeManagerWindows(opt.Root.Dir, toggle)
+	}
+	s.closeWindow = func() error {
+		s.windowMu.Lock()
+		pid := s.windowPID
+		s.windowMu.Unlock()
+		if pid != 0 {
+			return closeWailsWindows(pid)
+		}
+		return closeManagerWindows(opt.Root.Dir)
+	}
+	if opt.Desktop != nil {
+		s.launch = opt.Desktop.Open
+		s.closeWindow = opt.Desktop.Close
 	}
 	if s.removeOld == nil {
 		s.removeOld = func(l *logx.Logger) { removeOldEdgeProfiles(AppDataDir(), opt.Root.Dir, l) }
@@ -383,14 +419,16 @@ func Run(ctx context.Context, opt Options) error {
 	}
 	var w *Window
 	if opt.OpenWindow && startErr == nil {
-		if w, err = s.launch(base + "?t=" + s.token); err != nil {
+		if w, err = s.openTrackedManagerWindow(base + "?t=" + s.token); err != nil {
 			s.log.Errorf("打不开管理器窗口: %v", err)
-		} else if w.WebView2 {
+		} else if w != nil && w.WebView2 {
 			s.log.Infof("已用无边框 WebView2 窗口打开管理器")
-		} else if w.Edge {
+		} else if w != nil && w.Edge {
 			s.log.Infof("已用 %s 应用窗口打开管理器", appBrowserName())
+		} else if w != nil && w.Wails {
+			s.log.Infof("已用 Wails 原生窗口打开管理器")
 		} else {
-			if runtime.GOOS == "darwin" {
+			if runtime.GOOS == "darwin" || runtime.GOOS == "linux" {
 				s.log.Infof("已用默认浏览器打开管理器")
 			} else {
 				s.log.Infof("没找到 Edge，已用默认浏览器打开管理器")
@@ -404,6 +442,7 @@ func Run(ctx context.Context, opt Options) error {
 		s.waitForExit(ctx, w)
 	}
 	closeWebView2Window()
+	s.closeManagerWindowForExit()
 	s.stopTray()
 
 	s.log.Infof("管理器退出")
@@ -418,6 +457,71 @@ func Run(ctx context.Context, opt Options) error {
 	return startErr
 }
 
+func (s *server) openTrackedManagerWindow(pageURL string) (*Window, error) {
+	w, err := s.launch(pageURL)
+	if err != nil {
+		return nil, err
+	}
+	s.rememberWindow(w)
+	return w, nil
+}
+
+// rememberWindow records the Wails child behind the current manager window. It forgets the child
+// once it exits: a PID kept past that could be reused by an unrelated process, whose windows the
+// tray and the exit cleanup would then hide or close.
+func (s *server) rememberWindow(w *Window) {
+	var pid uint32
+	var done <-chan struct{}
+	if w != nil && w.Wails {
+		pid, done = w.PID, w.Done
+	}
+	s.windowMu.Lock()
+	s.windowPID, s.windowDone = pid, done
+	s.windowMu.Unlock()
+	if pid == 0 || done == nil {
+		return
+	}
+	go func() {
+		<-done
+		s.windowMu.Lock()
+		if s.windowPID == pid {
+			s.windowPID, s.windowDone = 0, nil
+		}
+		s.windowMu.Unlock()
+	}()
+}
+
+// managerWindowDone is the Done channel of the current Wails child, or nil when the current
+// manager window is not a Wails one.
+func (s *server) managerWindowDone() <-chan struct{} {
+	s.windowMu.Lock()
+	defer s.windowMu.Unlock()
+	return s.windowDone
+}
+
+// closeManagerWindowForExit closes the Wails child behind the current manager window and waits
+// for it, even with the tray: the updater's swap scans for this root's programs as soon as this
+// process exits. The window may have been reopened from the tray, so this is the server's current
+// one, not the launch at startup. Holding toggleMu makes the snapshot wait for a launch still
+// confirming its child, and windowClosing keeps the tray and the HTTP entry from starting another.
+func (s *server) closeManagerWindowForExit() {
+	s.toggleMu.Lock()
+	defer s.toggleMu.Unlock()
+	s.windowClosing = true
+	done := s.managerWindowDone()
+	if done == nil {
+		return
+	}
+	if err := s.closeWindow(); err != nil {
+		s.log.Warnf("退出前没能关闭 Wails 管理器窗口: %v", err)
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		s.log.Warnf("Wails 管理器窗口没有在五秒内退出")
+	}
+}
+
 // waitForExit returns when the manager should exit: ctx ended (jobs cancelled, waited for briefly), or the window is
 // gone and no job runs. A window counts as gone when the Edge process we started exited (unless it was a hand-off to
 // a running Edge) and no event stream is connected for closeGrace, or when no event stream has been connected for
@@ -427,7 +531,7 @@ func Run(ctx context.Context, opt Options) error {
 // icon's menu, which then ends it once no job runs, whether or not a page is still open.
 func (s *server) waitForExit(ctx context.Context, w *Window) {
 	var edgeDone <-chan struct{}
-	if w != nil {
+	if w != nil && (w.Edge || w.Wails) {
 		edgeDone = w.Done
 	}
 	resident := s.tray != nil
@@ -456,7 +560,7 @@ func (s *server) waitForExit(ctx context.Context, w *Window) {
 			return
 		case <-edgeDone:
 			edgeDone = nil
-			if !w.WebView2 && time.Since(w.Started) < edgeHandoffWindow {
+			if !w.WebView2 && w.Edge && time.Since(w.Started) < edgeHandoffWindow {
 				if runtime.GOOS == "darwin" {
 					s.log.Infof("Chrome 把窗口交给了已在运行的 Chrome；之后按页面连接判断窗口是否关闭")
 				} else {

@@ -164,7 +164,7 @@ func (b *bossKeys) close() {
 // manager then runs as before (it exits with its window) and has no boss keys.
 func (s *server) startTray(newTray newTrayFunc) {
 	tip := "ModAVD 管理器 · " + s.root.Dir
-	host, err := newTray(tip, trayEvents{hotKey: s.onHotKey, click: s.onTrayClick, doubleClick: s.onTrayDoubleClick, open: s.onTrayOpen, exit: s.onTrayExit})
+	host, err := newTray(tip, trayEvents{hotKey: s.onHotKey, click: s.onTrayOpen, doubleClick: s.onTrayDoubleClick, open: s.onTrayOpen, exit: s.onTrayExit})
 	if err != nil {
 		s.log.Warnf("放不了托盘图标，老板键也用不了；关掉窗口管理器就退出: %v", err)
 		return
@@ -236,24 +236,10 @@ func (s *server) onHotKey(id int) {
 	}
 }
 
-// onTrayClick brings every hidden window back.
-func (s *server) onTrayClick() {
-	s.toggleMu.Lock()
-	defer s.toggleMu.Unlock()
-	if s.trayStopped {
-		return
-	}
-	ctx, cancel := context.WithTimeout(s.ctx, 30*time.Second)
-	defer cancel()
-	if _, err := s.mgr.ShowHiddenWindows(ctx); err != nil && s.ctx.Err() == nil {
-		s.log.Warnf("没能显示藏起来的窗口: %s", errs.As(err).Message)
-	}
-}
-
 // onTrayDoubleClick toggles this root's manager Edge windows, or opens one when none exists.
 func (s *server) onTrayDoubleClick() { s.trayManagerWindow(true) }
 
-// onTrayOpen restores existing manager windows before opening a new one.
+// onTrayOpen handles a single click or the Open Manager menu item, without changing instance windows.
 func (s *server) onTrayOpen() { s.trayManagerWindow(false) }
 
 // handleWindowOpen is POST /api/window/open: a second ModAVD.exe launch asks the running manager to restore or open
@@ -288,7 +274,7 @@ func (s *server) openManagerWindow() error {
 func (s *server) trayManagerWindow(toggle bool) {
 	s.toggleMu.Lock()
 	defer s.toggleMu.Unlock()
-	if s.trayStopped || s.base == "" {
+	if s.trayStopped || s.windowClosing || s.base == "" {
 		return
 	}
 	if found, err := s.managerWindows(toggle); err != nil {
@@ -297,12 +283,14 @@ func (s *server) trayManagerWindow(toggle bool) {
 	} else if found {
 		return
 	}
-	if _, err := s.launch(s.base + "?t=" + s.token); err != nil {
+	if w, err := s.launch(s.base + "?t=" + s.token); err != nil {
 		s.log.Errorf("打不开管理器窗口: %v", err)
+	} else {
+		s.rememberWindow(w)
 	}
 }
 
-// onTrayExit asks the manager to exit (waitForExit); the hidden windows are shown on the way out (stopTray).
+// onTrayExit asks the manager to drain its jobs before exiting.
 func (s *server) onTrayExit() {
 	s.trayExitOnce.Do(func() {
 		s.log.Infof("在托盘菜单里点了退出")
@@ -310,8 +298,8 @@ func (s *server) onTrayExit() {
 	})
 }
 
-// stopTray, when the manager exits: this root's hidden windows are shown first (nothing would be left to bring them back),
-// then the keys are released and the icon removed.
+// stopTray restores hidden instances, releases the keys and removes the icon.
+// An explicit tray exit also closes this root's manager windows.
 func (s *server) stopTray() {
 	if s.tray == nil {
 		return
@@ -323,8 +311,15 @@ func (s *server) stopTray() {
 	}
 	// Already-dispatched callbacks may arrive after Close. None may hide windows again after cleanup.
 	s.trayStopped = true
-	if _, err := s.managerWindows(false); err != nil {
-		s.log.Warnf("退出前没能显示管理器窗口: %v", err)
+	select {
+	case <-s.trayExit:
+		if err := s.closeWindow(); err != nil {
+			s.log.Warnf("退出前没能关闭管理器窗口: %v", err)
+		}
+	default:
+		if _, err := s.managerWindows(false); err != nil {
+			s.log.Warnf("退出前没能显示管理器窗口: %v", err)
+		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	if shown, err := s.mgr.ShowHiddenWindows(ctx); err != nil {

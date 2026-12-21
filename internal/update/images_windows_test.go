@@ -86,6 +86,7 @@ func TestInstallBlocksRawAndSharedSDKStarts(t *testing.T) {
 	for _, mode := range []string{"direct", "shared SDK", "hardlink", "renamed PE"} {
 		t.Run(mode, func(t *testing.T) {
 			u, image := imageUpdate(t)
+			longerReplaceRetry(t) // the install is expected to go through once the probes have exited
 			r := u.Root
 			path := r.EmulatorExe()
 			switch mode {
@@ -140,6 +141,61 @@ func TestInstallBlocksRawAndSharedSDKStarts(t *testing.T) {
 	}
 }
 
+func TestInstallWaitsForTransientSDKDirectoryUse(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		code string
+	}{
+		{name: "short read"},
+		{name: "long read", code: errs.Busy},
+		{name: "canceled", code: errs.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			u, _ := imageUpdate(t)
+			path := filepath.Join(u.l.emulator(), "scan-target.dat")
+			if err := os.WriteFile(path, []byte("old SDK"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if tc.code == errs.Busy {
+				t.Cleanup(root.SetReplaceRetryForTest(150 * time.Millisecond))
+			}
+			scans := 0
+			u.scan = func(bool) ([]processUse, error) {
+				scans++
+				if scans != 2 {
+					return nil, nil
+				}
+				// A pathname-based read blocks the directory rename, even with delete sharing.
+				f, err := root.OpenShared(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { f.Close() })
+				if tc.code == "" {
+					timer := time.AfterFunc(250*time.Millisecond, func() { f.Close() })
+					t.Cleanup(func() { timer.Stop() })
+				} else if tc.code == errs.Canceled {
+					timer := time.AfterFunc(250*time.Millisecond, cancel)
+					t.Cleanup(func() { timer.Stop() })
+				}
+				return nil, nil
+			}
+			st, err := u.Install(ctx)
+			if tc.code == "" {
+				if err != nil || !st.Updated || st.Phase != phaseIdle || scans != 2 {
+					t.Fatalf("install after short SDK read: scans=%d status=%+v err=%v", scans, st, err)
+				}
+				return
+			}
+			if errs.CodeOf(err) != tc.code || st.Updated || st.Phase != phaseStaged || !isFile(path) {
+				t.Fatalf("interrupted swap: status=%+v err=%v", st, err)
+			}
+		})
+	}
+}
+
 func TestImageGatesSurviveDirectorySwapAndRecovery(t *testing.T) {
 	for _, recovering := range []bool{false, true} {
 		t.Run(map[bool]string{false: "install", true: "recover"}[recovering], func(t *testing.T) {
@@ -178,8 +234,13 @@ func TestImageGatesSurviveDirectorySwapAndRecovery(t *testing.T) {
 					t.Error("update worker did not finish")
 				}
 			})
+			// The two directories are looked at one after the other, not at once. swapIn first renames sdk\emulator
+			// to previous, then the stage to sdk\emulator; previous stays until finishInstall, which waits for
+			// metaLock. Looking at sdk\emulator first could see the old one just before the first rename and
+			// previous just after it, with sdk\emulator missing in between (ModAVD/ModAVD#403). Looking at
+			// previous first, sdk\emulator seen after it can only be the one the second rename put there.
 			deadline := time.Now().Add(5 * time.Second)
-			for !isDir(u.l.emulator()) || !isDir(u.l.previousEmulator()) {
+			for !isDir(u.l.previousEmulator()) || !isDir(u.l.emulator()) {
 				select {
 				case <-done:
 					t.Fatalf("update ended before metadata commit: %+v %v", result, updateErr)
@@ -298,6 +359,7 @@ func TestRunningSDKHardlinkOutsideRootBlocksUpdate(t *testing.T) {
 	assertStartLocks(t, u.Root, false)
 	p.Kill()
 	p.Wait()
+	longerReplaceRetry(t) // only for this install, which has to go through: the refusal above did not wait for it
 	if st, err = u.Install(context.Background()); err != nil || !st.Updated {
 		t.Fatalf("install after outside process exit: %+v %v", st, err)
 	}

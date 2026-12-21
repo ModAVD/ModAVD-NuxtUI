@@ -261,21 +261,37 @@ func TestTrayManagerEdgeProbe(t *testing.T) {
 	double()
 	wait("maximized window restored", func() bool { return check(true) && zoomed() })
 	t.Log("hide/show retained maximized placement")
+	instanceRestores := func() int {
+		// Wait for the dispatched tray action to finish before sampling the fake backend.
+		s.toggleMu.Lock()
+		defer s.toggleMu.Unlock()
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		return f.showHidden
+	}
+	if n := instanceRestores(); n != 0 {
+		t.Fatalf("double click requested %d instance restores", n)
+	}
+	double()
+	wait("manager windows hidden before single click", func() bool { return check(false) })
+	// Traverse the real single-click timer, then verify the existing manager windows come back without the instances.
+	post.Call(tray.HWND(), 0x8001, 1, 0x0202)
+	wait("manager windows restored by single click", func() bool { return check(true) })
+	if !slices.Equal(handles(getWindows(profile)), owned) {
+		t.Fatal("single click replaced manager HWNDs")
+	}
+	if n := instanceRestores(); n != 0 {
+		t.Fatalf("single click requested %d instance restores", n)
+	}
+	checkOther(true)
+	checkForeground()
 	if launches.Load() != 0 {
 		t.Fatal("restore opened an extra manager")
 	}
 	if pages.Load() != loads {
-		t.Fatalf("toggle reloaded page: %d -> %d", loads, pages.Load())
+		t.Fatalf("tray restore reloaded page: %d -> %d", loads, pages.Load())
 	}
-	f.mu.Lock()
-	single := f.showHidden
-	f.mu.Unlock()
-	if single != 0 {
-		t.Fatal("double click leaked instance restore")
-	}
-	// A single click really traverses the native timer to the server backend.
-	post.Call(tray.HWND(), 0x8001, 1, 0x0202)
-	wait("single-click instance restore", func() bool { f.mu.Lock(); defer f.mu.Unlock(); return f.showHidden == 1 })
+	t.Log("single click restored the same manager windows without restoring instances")
 	for i, reopen := range []func(){events.open, double} {
 		for _, w := range getWindows(profile) {
 			post.Call(w.HWND(), 0x0010, 0, 0)
@@ -290,15 +306,17 @@ func TestTrayManagerEdgeProbe(t *testing.T) {
 	wait("new manager window hidden", func() bool { ws := getWindows(profile); return len(ws) == 1 && !ws[0].Visible() })
 	other.onTrayDoubleClick()
 	checkOther(false)
+	events.exit()
+	s.waitForExit(t.Context(), nil)
 	s.stopTray()
-	wait("exit restored manager window", func() bool { ws := getWindows(profile); return len(ws) == 1 && ws[0].Visible() })
+	wait("exit closed manager window", func() bool { return len(getWindows(profile)) == 0 })
 	checkOther(false)
 	events.doubleClick()
 	events.open()
-	if launches.Load() != 2 || !getWindows(profile)[0].Visible() {
-		t.Fatal("late callback changed window after exit")
+	if launches.Load() != 2 || len(getWindows(profile)) != 0 {
+		t.Fatal("late callback opened window after exit")
 	}
-	t.Logf("exit restored window; page requests before close %d; isolated single click delivered once", loads)
+	t.Logf("exit closed root A window; root B remained hidden; page requests before close %d", loads)
 	// Record only process identities belonging to our profiles; no unrelated command line is logged.
 	ps, _ := win.ListProcesses()
 	for _, p := range ps {

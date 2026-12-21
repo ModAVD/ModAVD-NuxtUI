@@ -119,17 +119,22 @@ func imgSpec(data []byte) root.SDKComponent {
 // setup swaps in the test catalogue, a short retry pause and plenty of free space.
 func setup(t *testing.T, specs ...root.SDKComponent) {
 	t.Helper()
-	oldOS, oldCat, oldDelay, oldDisk := fetchGOOS, componentCatalogue, retryDelay, diskFree
-	t.Cleanup(func() { fetchGOOS, componentCatalogue, retryDelay, diskFree = oldOS, oldCat, oldDelay, oldDisk })
+	oldOS, oldCat, oldDelay, oldDisk := fetchGOOS, nextComponentCatalogue, retryDelay, diskFree
+	t.Cleanup(func() { fetchGOOS, nextComponentCatalogue, retryDelay, diskFree = oldOS, oldCat, oldDelay, oldDisk })
 	fetchGOOS = "windows"
-	componentCatalogue = func() []root.SDKComponent { return append([]root.SDKComponent(nil), specs...) }
+	nextComponentCatalogue = func() []root.SDKComponent { return append([]root.SDKComponent(nil), specs...) }
 	retryDelay = 10 * time.Millisecond
 	diskFree = func(string) (uint64, error) { return 1 << 40, nil }
 }
 
-// tempRoot is a ModAVD root (sdk\emulator\emulator.exe) under $MODAVD_TEST_TMP\components when set, else the OS temp directory;
-// sub adds directories under it. Skipped when the base path is not ASCII: fetch refuses such a root.
+// tempRoot is an isolated test root with a synthetic, verified Next engine.
 func tempRoot(t *testing.T, sub ...string) *root.Root {
+	t.Helper()
+	return tempRootWithNext(t, true, sub...)
+}
+
+// The fixture lives under MODAVD_TEST_TMP or the OS temp directory and never uses a real SDK.
+func tempRootWithNext(t *testing.T, next bool, sub ...string) *root.Root {
 	t.Helper()
 	var base string
 	if env := os.Getenv("MODAVD_TEST_TMP"); env != "" {
@@ -149,6 +154,9 @@ func tempRoot(t *testing.T, sub ...string) *root.Root {
 	r, err := root.New(dir)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if next {
+		putNextEngine(t, r, "ok")
 	}
 	return r
 }
@@ -347,7 +355,7 @@ func (o *outcome) warned(s string) bool {
 }
 
 func opts(ms ...*mirror) Options {
-	o := Options{AcceptLicense: true}
+	o := Options{EngineNext: true, AcceptLicense: true}
 	for _, m := range ms {
 		o.MirrorURLs = append(o.MirrorURLs, m.url())
 	}
@@ -472,7 +480,7 @@ func TestFetchInstallsThenSkips(t *testing.T) {
 		t.Errorf("the download source line is not before the license:\n%s", logged)
 	}
 	for _, s := range []string{"参数：AcceptLicense=true", "  URL " + m.url() + "pt.zip", "下载结束：", "退出码 0",
-		"完成，可以新建实例了；用 AUTO-MAS 的，也可以在 AUTO-MAS 里添加这个文件夹了。"} {
+		"完成，可以新建新类型实例了。"} {
 		if !strings.Contains(logged, s) {
 			t.Errorf("log lacks %q:\n%s", s, logged)
 		}
@@ -602,7 +610,7 @@ func TestFetch416KeepsPart(t *testing.T) {
 
 	r := tempRoot(t)
 	putFile(t, filepath.Join(downloadsDir(r), "pt.zip.part"), string(pt[:10]))
-	out := fetch(t, nil, r, Options{AcceptLicense: true, MirrorURLs: []string{short, good.url()}})
+	out := fetch(t, nil, r, Options{EngineNext: true, AcceptLicense: true, MirrorURLs: []string{short, good.url()}})
 	time.Sleep(200 * time.Millisecond) // a pooled connection would have read the stray bytes by now
 	if out.err != nil {
 		t.Fatal(out.err)
@@ -624,7 +632,7 @@ func TestFetch416KeepsPart(t *testing.T) {
 	r = tempRoot(t)
 	part := filepath.Join(downloadsDir(r), "pt.zip.part")
 	putFile(t, part, string(pt[:10]))
-	out = fetch(t, nil, r, Options{AcceptLicense: true, MirrorURLs: []string{short}})
+	out = fetch(t, nil, r, Options{EngineNext: true, AcceptLicense: true, MirrorURLs: []string{short}})
 	time.Sleep(200 * time.Millisecond)
 	wantCode(t, out.err, errs.ComponentsUnavailable)
 	if e := errs.As(out.err); !strings.Contains(e.Message, "HTTP 416") || !strings.Contains(e.Advice, "删掉 "+part) {
@@ -877,7 +885,7 @@ func TestFetchUsesProxyChild(t *testing.T) {
 	t.Setenv("HTTP_PROXY", proxy.URL) // before the first request of this process
 
 	r := tempRoot(t)
-	out := fetch(t, nil, r, Options{AcceptLicense: true, MirrorURLs: []string{"http://mirror.invalid/repo/"}})
+	out := fetch(t, nil, r, Options{EngineNext: true, AcceptLicense: true, MirrorURLs: []string{"http://mirror.invalid/repo/"}})
 	if out.err != nil {
 		t.Fatal(out.err)
 	}
@@ -899,15 +907,20 @@ func TestFetchManifestLimits(t *testing.T) {
 	setup(t, ptSpec(pt))
 	doc := manifestDoc(testLicense)
 
+	// The document is padded with white space (still well-formed) to 1000 bytes: at 20 ms a byte the whole takes about
+	// 20 s, so nothing but ManifestTimeout (1 s) ends the fetch, and a slow CI machine may take several seconds past it
+	// (5.4 s was seen, ModAVD/ModAVD#403) without the bound below, 10 s, being near the 20 s of a timeout that does not
+	// work.
+	dribbled := doc + strings.Repeat(" ", max(0, 1000-len(doc)))
 	slow := newMirror(t, map[string][]byte{"pt.zip": pt})
 	slow.serveManifest = func(w http.ResponseWriter, r *http.Request) {
 		fl := w.(http.Flusher)
-		for k := range len(doc) {
-			if _, err := io.WriteString(w, doc[k:k+1]); err != nil || r.Context().Err() != nil {
+		for k := range len(dribbled) {
+			if _, err := io.WriteString(w, dribbled[k:k+1]); err != nil || r.Context().Err() != nil {
 				return
 			}
 			fl.Flush()
-			time.Sleep(20 * time.Millisecond) // never a stall, but the whole takes about 8 s
+			time.Sleep(20 * time.Millisecond) // never a stall, but the whole takes about 20 s
 		}
 	}
 	o := opts(slow)
@@ -915,7 +928,7 @@ func TestFetchManifestLimits(t *testing.T) {
 	started := time.Now()
 	out := fetch(t, nil, tempRoot(t), o)
 	wantCode(t, out.err, errs.ComponentsUnavailable)
-	if !strings.Contains(out.err.Error(), "整个过程超过") || time.Since(started) > 4*time.Second || len(slow.zipReqs()) != 0 {
+	if !strings.Contains(out.err.Error(), "整个过程超过") || time.Since(started) > 10*time.Second || len(slow.zipReqs()) != 0 {
 		t.Fatalf("after %v: %v, %d zip requests", time.Since(started), out.err, len(slow.zipReqs()))
 	}
 
@@ -1381,7 +1394,7 @@ func TestFetchConnectTimeout(t *testing.T) {
 		}
 	})
 	b := newMirror(t, map[string][]byte{"pt.zip": pt})
-	o := Options{AcceptLicense: true, MirrorURLs: []string{"https://" + ln.Addr().String() + "/", b.url()},
+	o := Options{EngineNext: true, AcceptLicense: true, MirrorURLs: []string{"https://" + ln.Addr().String() + "/", b.url()},
 		ConnectTimeout: 300 * time.Millisecond}
 	start := time.Now()
 	out := fetch(t, nil, tempRoot(t), o)
@@ -1399,7 +1412,7 @@ func TestFetchConnectTimeout(t *testing.T) {
 		hold(c, req)
 	})
 	b2 := newMirror(t, map[string][]byte{"pt.zip": pt})
-	o = Options{AcceptLicense: true, MirrorURLs: []string{slow, b2.url()}, ConnectTimeout: 300 * time.Millisecond}
+	o = Options{EngineNext: true, AcceptLicense: true, MirrorURLs: []string{slow, b2.url()}, ConnectTimeout: 300 * time.Millisecond}
 	start = time.Now()
 	out = fetch(t, nil, tempRoot(t), o)
 	if out.err != nil || !out.warned("下载 平台工具（adb）（等服务器回应），0.3 秒内没有进展") || len(b2.zipReqs()) != 1 ||

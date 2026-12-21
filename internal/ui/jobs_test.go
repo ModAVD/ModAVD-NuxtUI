@@ -124,7 +124,6 @@ func TestBusyAndStopWhileStart(t *testing.T) {
 	expectError(t, h.do("POST", "/api/instances/3/install", nil, withHeader("Content-Type", "multipart/form-data; boundary=x")),
 		http.StatusConflict, errs.Busy)
 	expectError(t, h.do("DELETE", "/api/instances/3?confirm=1", nil), http.StatusConflict, errs.Busy)
-	expectError(t, h.do("POST", "/api/instances/3/disk-trim", "{}"), http.StatusConflict, errs.Busy)
 	// another instance is not affected
 	expect(t, h.do("POST", "/api/instances/4/start", nil), http.StatusAccepted, nil)
 
@@ -136,7 +135,8 @@ func TestBusyAndStopWhileStart(t *testing.T) {
 	var stop jobView
 	expect(t, h.do("POST", "/api/instances/3/stop", `{"force":true}`), http.StatusAccepted, &stop)
 	canceled := h.waitJob(start.ID, stateIs(stateCanceled))
-	if canceled.Error == nil || canceled.Error.Code != errs.Canceled || canceled.FinishedAt == "" {
+	if canceled.Error == nil || canceled.Error.Code != errs.Canceled || canceled.FinishedAt == "" ||
+		canceled.Error.Message != "开机被关机打断" || canceled.Error.Details[errs.Reason] != "stopped" || canceled.Error.Advice != "" {
 		t.Fatalf("cancelled start %+v", canceled)
 	}
 	// while the stop runs, nothing else starts on that instance, a second stop included
@@ -167,7 +167,7 @@ func TestCancelJob(t *testing.T) {
 		t.Fatalf("cancel answered %+v", c)
 	}
 	got := h.waitJob(j.ID, stateIs(stateCanceled))
-	if got.Error == nil || got.Error.Code != errs.Canceled || got.Result != nil {
+	if got.Error == nil || got.Error.Code != errs.Canceled || got.Error.Details[errs.Reason] == "stopped" || got.Result != nil {
 		t.Fatalf("cancelled job %+v", got)
 	}
 	// cancelling a finished job changes nothing
@@ -213,6 +213,20 @@ func TestCancelCreateJob(t *testing.T) {
 	defer h.f.mu.Unlock()
 	if len(h.f.stops) != 0 {
 		t.Fatalf("job cancel sent stop: %+v", h.f.stops)
+	}
+}
+
+func TestCanceledJobKeepsPartialResult(t *testing.T) {
+	h := newHarness(t, nil)
+	j, err := h.s.startJob(kindGameImport, 3, func(context.Context, *job, backend) (any, error) {
+		return []emu.GameImportResult{{Package: "example.game", Incomplete: true, ResourcesDone: []string{"one"}}}, errs.New(errs.Canceled, "已取消")
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := h.waitJob(j.ID, stateIs(stateCanceled))
+	if got.Result == nil {
+		t.Fatalf("the partial result was dropped: %+v", got)
 	}
 }
 
@@ -319,5 +333,16 @@ func TestLifetime(t *testing.T) {
 	// an Edge that exits at once handed its window over: not a close
 	if within(returned(&Window{Edge: true, Started: time.Now(), Done: closed}), 500*time.Millisecond) {
 		t.Fatal("took an Edge hand-off for a closed window")
+	}
+}
+
+func TestCreateProgressClock(t *testing.T) {
+	s := &server{hub: newHub()}
+	j := &job{view: jobView{State: stateRunning, Kind: "create"}}
+	eta := emu.CreateETA{EndMS: 50000, TotalMS: 42000}
+	s.progressFn(j)(emu.Progress{Step: "launch", Done: 250, Total: 1000, CreateETA: eta, Remaining: 31.5})
+	p := j.snapshot().Progress
+	if p == nil || p.CreateETA != eta || p.Remaining != 31.5 || p.Done != 250 {
+		t.Fatalf("job progress: %+v", p)
 	}
 }

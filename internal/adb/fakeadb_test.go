@@ -34,9 +34,10 @@ import (
 )
 
 const (
-	fakeAdbModeEnv  = "MODAVD_FAKE_ADB"
-	fakeAdbStateEnv = "MODAVD_FAKE_ADB_STATE"
-	fakeAdbPortEnv  = "MODAVD_FAKE_ADB_PORT"
+	fakeAdbModeEnv       = "MODAVD_FAKE_ADB"
+	fakeAdbStateEnv      = "MODAVD_FAKE_ADB_STATE"
+	fakeAdbPortEnv       = "MODAVD_FAKE_ADB_PORT"
+	fakeAdbIgnoreKillEnv = "MODAVD_FAKE_ADB_IGNORE_KILL" // kill-server answers 0 but leaves the server running
 )
 
 func TestMain(m *testing.M) {
@@ -72,6 +73,11 @@ func fakeAdbServer() int {
 	if err != nil {
 		return 1
 	}
+	// Let this server's start-server client exit even if the test immediately stops the listener.
+	if _, err := os.Stdout.Write([]byte{1}); err != nil {
+		return 1
+	}
+	os.Stdout.Close()
 	state := os.Getenv(fakeAdbStateEnv)
 	go func() { // never outlive the test by much
 		time.Sleep(2 * time.Minute)
@@ -136,18 +142,24 @@ func fakeAdbClient(args []string) int {
 		}
 		cmd := exec.Command(exe)
 		cmd.Env = append(os.Environ(), fakeAdbModeEnv+"=server", fakeAdbPortEnv+"="+port)
+		ready, err := cmd.StdoutPipe()
+		if err != nil {
+			return 1
+		}
+		defer ready.Close()
 		if err := cmd.Start(); err != nil {
 			return 1
 		}
-		cmd.Process.Release()
-		// like adb: return once the server accepts
-		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
-			if c, err := net.Dial("tcp", "127.0.0.1:"+port); err == nil {
-				c.Close()
-				return 0
-			}
+		defer cmd.Process.Release()
+		// The listener can be gone before a TCP poll, leaving this client holding adb.exe through cleanup.
+		// A byte or EOF belongs to the child we started, not whoever happens to own this port now.
+		timer := time.AfterFunc(5*time.Second, func() { ready.Close() })
+		defer timer.Stop()
+		var ack [1]byte
+		if _, err := io.ReadFull(ready, ack[:]); err != nil || ack[0] != 1 {
+			return 1
 		}
-		return 1
+		return 0
 	case "get-state":
 		appendState(os.Getenv(fakeAdbStateEnv), "asked:"+serial) // lets a test wait for polls after a registration
 		switch fakeDeviceState(serial) {
@@ -160,6 +172,18 @@ func fakeAdbClient(args []string) int {
 		}
 		fmt.Fprintf(os.Stderr, "error: device '%s' not found\n", serial)
 		return 1
+	case "kill-server": // like adb: the server of -P <port> ends, nothing is printed
+		if os.Getenv(fakeAdbIgnoreKillEnv) != "" {
+			return 0 // a server that does not go away
+		}
+		n, _ := strconv.Atoi(port)
+		if pid, up, err := win.ListenerPID(n); err == nil && up {
+			if p, ok := win.FindProcess(pid); ok {
+				p.Kill()
+				p.Wait(5 * time.Second)
+			}
+		}
+		return 0
 	case "reconnect": // the server drops serial's connection; an emulator's does not come back by itself
 		appendState(os.Getenv(fakeAdbStateEnv), "kicked:"+serial)
 		fmt.Printf("reconnecting %s [offline]\n", serial)
@@ -461,13 +485,17 @@ func TestPrepareForCloseFakeAdb(t *testing.T) {
 	t.Run("offline, the try ends after offlineRecoverWait", func(t *testing.T) {
 		f.reset(t, "offline:"+serial, "adbd-down:"+serial)
 		stubQemu(t, win.Process{PID: 1}, true)
+		// The timeout is far longer than offlineRecoverWait (2 s) plus the slack below: a try bounded by the timeout
+		// alone would poll the instance that stays offline for the whole 2 minutes. The slack is for the fake adb's
+		// processes, which start and are ended slowly on a busy CI machine (ModAVD/ModAVD#403).
+		const timeout = 2 * time.Minute
 		start := time.Now()
-		if state, reason := f.c.PrepareForClose(ctx, console, 10*time.Second); reason != "" || state != CloseOffline {
+		if state, reason := f.c.PrepareForClose(ctx, console, timeout); reason != "" || state != CloseOffline {
 			t.Errorf("PrepareForClose = %q, %q", state, reason)
 		}
 		// the try takes at most offlineRecoverWait after the first get-state, however long the timeout
-		if took := time.Since(start); took > offlineRecoverWait+3*time.Second {
-			t.Errorf("took %v, want the first get-state and at most %v", took, offlineRecoverWait)
+		if took := time.Since(start); took > offlineRecoverWait+30*time.Second {
+			t.Errorf("took %v with a %v timeout, want the first get-state and at most %v", took, timeout, offlineRecoverWait)
 		}
 	})
 
@@ -486,14 +514,18 @@ func TestPrepareForCloseFakeAdb(t *testing.T) {
 		f.reset(t, "offline:"+serial, "adbd-down:"+serial)
 		stubQemu(t, win.Process{PID: 1}, true)
 		// The timeout, not offlineRecoverWait, ends the try; it leaves the first get-state seconds to answer.
+		// offlineRecoverWait is 2 minutes: a try that went past the timeout would poll the instance that stays offline
+		// until then. The bound below is far from that and leaves the fake adb's processes, which start and are ended
+		// slowly on a busy CI machine, room past the timeout (4.2 s with a 3 s timeout was seen there,
+		// ModAVD/ModAVD#403).
 		setOfflineRecoverWait(t, 2*time.Minute)
 		const timeout = 3 * time.Second
 		start := time.Now()
 		if state, _ := f.c.PrepareForClose(ctx, console, timeout); state != CloseOffline {
 			t.Errorf("state = %q", state)
 		}
-		if took := time.Since(start); took > timeout+time.Second {
-			t.Errorf("took %v with a %v timeout", took, timeout)
+		if took := time.Since(start); took > timeout+30*time.Second {
+			t.Errorf("took %v with a %v timeout (offlineRecoverWait %v)", took, timeout, offlineRecoverWait)
 		}
 	})
 }
@@ -577,10 +609,19 @@ func TestServerStartsAndScriptServer(t *testing.T) {
 	if registered, err := f.c.ShareWithScriptServer(ctx, 20080); err != nil || !registered {
 		t.Fatalf("ShareWithScriptServer = %v %v", registered, err)
 	}
-	if registered, err := f.c.ShareWithScriptServer(ctx, 20080); err != nil || registered {
-		t.Errorf("registered again while listed: %v %v", registered, err)
-	}
+	// The registration has no answer: the fake server notes it on its own goroutine, which on a busy CI machine may
+	// not have run yet when the next look comes (ModAVD/ModAVD#403: registered twice, the second look found an empty
+	// list). The boot watch never looks twice in a row like this (the script server once per restart of it, the
+	// default server every 30 s); wait until the server lists the instance.
 	want := "on:" + strconv.Itoa(scriptPort) + ":20081"
+	for deadline := time.Now().Add(30 * time.Second); !slices.Contains(stateLines(f.state), want); time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("the script server does not list the instance 30 s after its registration: %v", stateLines(f.state))
+		}
+	}
+	if registered, err := f.c.ShareWithScriptServer(ctx, 20080); err != nil || registered {
+		t.Errorf("registered again while listed: %v %v (state %v)", registered, err, stateLines(f.state))
+	}
 	if n := strings.Count(strings.Join(stateLines(f.state), " "), want); n != 1 {
 		t.Errorf("%s registered %d times: %v", want, n, stateLines(f.state))
 	}
@@ -701,7 +742,7 @@ func TestReregisterFakeAdb(t *testing.T) {
 	t.Run("offline, adbd does not answer", func(t *testing.T) {
 		f.reset(t, "offline:"+serial, "adbd-down:"+serial)
 		stubQemu(t, old, true)
-		ctx, cancel := context.WithTimeout(ctx, reregisterStateTimeout+reregisterWait+5*time.Second)
+		ctx, cancel := context.WithTimeout(ctx, reregisterStateTimeout+reregisterWait+20*time.Second)
 		defer cancel()
 		var reconnectStarted time.Time
 		logger := f.c.Log
@@ -718,7 +759,10 @@ func TestReregisterFakeAdb(t *testing.T) {
 		if ctx.Err() != nil {
 			t.Errorf("Reregister reached the test deadline after %v: %v", time.Since(start), ctx.Err())
 		}
-		const reconnectLimit = reregisterWait + 2*time.Second
+		// The poll stops after reregisterWait; the fake adb's processes start and end slowly on a busy CI machine (7.8 s with
+		// a 5 s wait was seen there, ModAVD/ModAVD#403), so the bound only has to be far from "polls until the test's
+		// own deadline" (the ctx above, which a loop that never stops would run into and fail on).
+		const reconnectLimit = reregisterWait + 15*time.Second
 		if reconnectStarted.IsZero() {
 			t.Error("Reregister did not start reconnecting")
 		} else if took := time.Since(reconnectStarted); took > reconnectLimit {
@@ -755,4 +799,130 @@ func TestReregisterFakeAdb(t *testing.T) {
 			t.Errorf("Run = %d %q, registrations %v", res.Code, res.Out, f.registered())
 		}
 	})
+}
+
+// TestRunThroughExec: with Client.Exec set, Run hands it what adb.exe would get (after the server check) and makes the
+// same Result of what it writes and returns; a deadline or a cancel while it runs are adb's timeout and cancel; Derive
+// keeps it.
+func TestRunThroughExec(t *testing.T) {
+	f := newFakeAdb(t)
+	ctx := context.Background()
+	if ok, err := f.c.EnsureServer(ctx, 10*time.Second); err != nil || !ok {
+		t.Fatalf("fake server did not start: %v %v", ok, err)
+	}
+	var got [][]string
+	f.c.Exec = func(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+		got = append(got, args)
+		switch args[len(args)-1] {
+		case "hang":
+			<-ctx.Done()
+			return -1
+		case "both":
+			io.WriteString(stdout, "out\n")
+			io.WriteString(stderr, "err\n")
+			return 3
+		}
+		io.WriteString(stdout, "device\n")
+		return 0
+	}
+	port := strconv.Itoa(f.c.Root.AdbServerPort())
+	if res := f.c.Run(ctx, RunOptions{Serial: "emulator-20080"}, "get-state"); res.Code != 0 || res.Out != "device" {
+		t.Errorf("get-state: %+v", res)
+	}
+	if want := []string{"-P", port, "-s", "emulator-20080", "get-state"}; len(got) != 1 || !slices.Equal(got[0], want) {
+		t.Errorf("args %q, want %q", got, want)
+	}
+	if res := f.c.Run(ctx, RunOptions{}, "both"); res.Code != 3 || res.Out != "out\nerr" {
+		t.Errorf("merged: %+v", res)
+	}
+	if res := f.c.Run(ctx, RunOptions{Raw: true}, "both"); res.Code != 3 || string(res.Stdout) != "out\n" || res.Stderr != "err" || res.Out != "err" {
+		t.Errorf("raw: %+v", res)
+	}
+	var out strings.Builder
+	if res := f.c.Run(ctx, RunOptions{Stdout: &out}, "both"); res.Code != 3 || out.String() != "out\n" || res.Out != "err" {
+		t.Errorf("stdout writer: %+v, %q", res, out.String())
+	}
+	if res := f.c.Run(ctx, RunOptions{Timeout: 100 * time.Millisecond}, "hang"); res.Code != -1 || res.Out != "adb hang 超时（0 秒）" {
+		t.Errorf("timeout: %+v", res)
+	}
+	cctx, cancel := context.WithCancel(ctx)
+	time.AfterFunc(100*time.Millisecond, cancel)
+	if res := f.c.Run(cctx, RunOptions{Timeout: time.Minute}, "hang"); res.Code != -1 || res.Out != "adb hang 已取消" {
+		t.Errorf("cancel: %+v", res)
+	}
+	got = nil
+	if res := f.c.Derive(logx.Nop(), nil).Run(ctx, RunOptions{}, "get-state"); res.Code != 0 || len(got) != 1 {
+		t.Errorf("derived client: %+v, %d calls", res, len(got))
+	}
+}
+
+// An unrelated listener must not make a failed bind look like a successful fake server start.
+func TestFakeAdbStartWaitsForItsOwnServer(t *testing.T) {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	port := strconv.Itoa(ln.Addr().(*net.TCPAddr).Port)
+	if code := fakeAdbClient([]string{"-P", port, "start-server"}); code != 1 {
+		t.Fatalf("start-server on an occupied port returned %d, want 1", code)
+	}
+}
+
+// TestRestartServerFakeAdb: RestartServer sends kill-server to the private server, waits until it is gone and starts a
+// new one (another process); with no server listening it just starts one.
+func TestRestartServerFakeAdb(t *testing.T) {
+	f := newFakeAdb(t)
+	ctx := context.Background()
+	if ok, err := f.c.EnsureServer(ctx, 10*time.Second); err != nil || !ok {
+		t.Fatalf("fake server did not start: %v %v", ok, err)
+	}
+	before, up, err := win.ListenerPID(f.port)
+	if err != nil || !up {
+		t.Fatalf("no listener: %v %v", up, err)
+	}
+	ok, err := f.c.RestartServer(ctx)
+	if err != nil || !ok {
+		t.Fatalf("RestartServer = %v, %v", ok, err)
+	}
+	after, up, err := win.ListenerPID(f.port)
+	if err != nil || !up || after == before {
+		t.Errorf("listener pid %d -> %d (up %v, err %v), want a new server", before, after, up, err)
+	}
+	if f.logs.count("结束私有 adb server（端口") != 1 {
+		t.Errorf("restart not logged: %q", f.logs.msgs)
+	}
+
+	f.killServer(t)
+	f.logs.mu.Lock()
+	f.logs.msgs = nil
+	f.logs.mu.Unlock()
+	if ok, err := f.c.RestartServer(ctx); err != nil || !ok {
+		t.Fatalf("RestartServer without a server = %v, %v", ok, err)
+	}
+	if f.logs.count("结束私有 adb server（端口") != 0 {
+		t.Errorf("nothing to end, yet logged: %q", f.logs.msgs)
+	}
+}
+
+// TestRestartServerOldServerStays: a server that answers kill-server but does not exit is a failed restart, not a
+// successful one: EnsureServer would see the old listener and call it up, and the caller would go on to blame the
+// keys for a restart that never happened.
+func TestRestartServerOldServerStays(t *testing.T) {
+	f := newFakeAdb(t)
+	ctx := context.Background()
+	if ok, err := f.c.EnsureServer(ctx, 10*time.Second); err != nil || !ok {
+		t.Fatalf("fake server did not start: %v %v", ok, err)
+	}
+	saved := serverStopWait
+	serverStopWait = time.Second
+	t.Cleanup(func() { serverStopWait = saved })
+	t.Setenv(fakeAdbIgnoreKillEnv, "1")
+	ok, err := f.c.RestartServer(ctx)
+	if err == nil || ok {
+		t.Fatalf("RestartServer = %v, %v, want an error for a server that stays", ok, err)
+	}
+	if !strings.Contains(err.Error(), "kill-server") || !strings.Contains(err.Error(), "没有重启") {
+		t.Errorf("err = %v", err)
+	}
 }

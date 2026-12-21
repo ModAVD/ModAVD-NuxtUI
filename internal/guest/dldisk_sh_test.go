@@ -1,11 +1,14 @@
 package guest
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"modavd/internal/testutil"
 )
@@ -17,9 +20,11 @@ import (
 //   - pgrep -u <uid> prints a pid when <root>/running lists the uid; pgrep -f finds nothing (no watcher);
 //   - truncate makes the file, mke2fs writes "ext4" into it and logs the call, tune2fs -l prints the state in
 //     <root>/fsstate (clean without it);
-//   - losetup keeps its table in <root>/loops; mount adds a line to mountinfo and logs its options, umount takes the
+//   - losetup keeps its table in <root>/loops and refuses an image path of more than 63 bytes, as the toybox one of the
+//     guest does; mount adds a line to mountinfo and logs its options, umount takes the
 //     line out and frees the loop device of an image, as the kernel does;
 //   - df reports <root>/free_kb (30 GB without it); nohup starts nothing;
+//   - mke2fs logs every call in mke2fs.attempts, also a failing one;
 //   - mke2fs, mount and umount fail (doing nothing) on a path containing what <root>/<name>.fail holds.
 //
 // What the "image" holds is simply the inner directory: it stays when the image is unmounted and goes when the script
@@ -42,6 +47,7 @@ const (
 
 func newDDGuest(t *testing.T) *ddGuest {
 	t.Helper()
+	testutil.SkipGuestShellOnWindows(t)
 	sh, err := exec.LookPath("sh")
 	if err != nil {
 		t.Skip("no sh")
@@ -64,6 +70,7 @@ func newDDGuest(t *testing.T) *ddGuest {
 	}
 	g.write("/proc/self/mountinfo", "22 1 253:0 / / ro,relatime - ext4 /dev/root ro\n")
 	g.write(ddMedia+".label", ddLabel)
+	g.write("/proc/sys/kernel/random/boot_id", "boot1\n")
 
 	stub := func(name, body string) {
 		if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\nR=$MODAVD_DLDISK_ROOT\n"+body+"\n"), 0o755); err != nil {
@@ -94,12 +101,14 @@ exit 0`)
 	stub("truncate", `[ "$1" = -s ] || exit 1
 : > "$3"`)
 	stub("mke2fs", `for a in "$@"; do img=$a; done
+echo "$*" >> "$R/mke2fs.attempts"
 `+fails("mke2fs", "$img")+`echo ext4 > "$img"
 echo "$*" >> "$R/mke2fs.log"`)
 	stub("tune2fs", `echo "Filesystem state:         $(cat "$R/fsstate" 2>/dev/null || echo clean)"`)
 	stub("losetup", `case "$1" in
 -a) cat "$R/loops" 2>/dev/null ;;
--f) n=$(( $(grep -c . "$R/loops" 2>/dev/null) + 7 ))
+-f) [ ${#3} -gt $(( ${#R} + 63 )) ] && { echo "losetup: ${3#$R} > 64 bytes" >&2; exit 1; }
+    n=$(( $(grep -c . "$R/loops" 2>/dev/null) + 7 ))
     echo "/dev/block/loop$n: [fd00]:12 (${3#$R})" >> "$R/loops"; echo "/dev/block/loop$n" ;;
 -d) grep -v "^$2:" "$R/loops" > "$R/loops.new"; cp "$R/loops.new" "$R/loops" ;;
 esac`)
@@ -109,11 +118,21 @@ if [ "$3" = -o ]; then opts=$4; dev=$5; else opts=$5; dev=$3; fi
 dir=$6
 `+fails("mount", "$2 $dir")+`echo "$2 $opts ${dir#$R}" >> "$R/mount.log"
 echo "50 22 7:56 / ${dir#$R} rw,noatime - $2 $dev rw,$opts" >> "$R/proc/self/mountinfo"`)
-	stub("umount", fails("umount", "$1")+`echo "${1#$R}" >> "$R/umount.log"
+	stub("umount", `if [ -f "$R/busy" ]; then echo "Device or resource busy" >&2; exit 1; fi
+`+fails("umount", "$1")+`echo "${1#$R}" >> "$R/umount.log"
 dev=$(grep " ${1#$R} " "$R/proc/self/mountinfo" | awk '{print $(NF-1)}')
 grep -vF " ${1#$R} " "$R/proc/self/mountinfo" > "$R/mountinfo.new"; cp "$R/mountinfo.new" "$R/proc/self/mountinfo"
 case "$dev" in /dev/block/loop*) grep -v "^$dev:" "$R/loops" > "$R/loops.new"; cp "$R/loops.new" "$R/loops" ;; esac
 exit 0`)
+	stub("timeout", `shift; exec "$@"`)
+	stub("am", `echo "$*" >> "$R/am.log"
+rm -f "$R/busy" "$R/running"`)
+	// Advance a cancelled shutdown without sleeping. The next real shutdown is after the hold expires.
+	stub("sleep", `if [ "$1" = 0.25 ] && [ -f "$R/shutting-down" ]; then rm -f "$R/busy" "$R/running"; fi
+[ -f "$R/cancel" ] || exit 0
+echo tick >> "$R/ticks"
+[ "$(grep -c tick "$R/ticks")" -lt 12 ] || echo 0shutdown > "$R/shutdown"`)
+	stub("getprop", `[ "$1" = sys.shutdown.requested ] && cat "$R/shutdown" 2>/dev/null`)
 	// "daemon" starts the watcher through nohup: here that starts nothing, so no loop is left running on the host
 	stub("nohup", `exit 0`)
 	stub("df", `echo "Filesystem 1K-blocks Used Available Use% Mounted on"
@@ -161,6 +180,12 @@ func (g *ddGuest) remove(p string) {
 // run runs `sh modavd-dldisk.sh <action>` and returns its output.
 func (g *ddGuest) run(action string) string {
 	g.t.Helper()
+	out, _ := g.runResult(action)
+	return out
+}
+
+func (g *ddGuest) runResult(action string) (string, error) {
+	g.t.Helper()
 	b, err := Script(DownloadDisk)
 	if err != nil {
 		g.t.Fatal(err)
@@ -169,12 +194,17 @@ func (g *ddGuest) run(action string) string {
 	if err := os.WriteFile(script, b, 0o644); err != nil {
 		g.t.Fatal(err)
 	}
-	cmd := exec.Command(g.sh, "-c", stubbedSh, "sh", filepath.ToSlash(script), action)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, g.sh, "-c", stubbedSh, "sh", filepath.ToSlash(script), action)
 	cmd.Env = g.env
-	b, _ = cmd.CombinedOutput()
+	b, err = cmd.CombinedOutput()
+	if ctx.Err() != nil {
+		g.t.Fatal(ctx.Err())
+	}
 	out := strings.ReplaceAll(string(b), "\r", "")
 	g.t.Logf("%s: %s", action, out) // shown when the test fails
-	return out
+	return out, err
 }
 
 func (g *ddGuest) mountedOn(p string) bool {
@@ -207,11 +237,49 @@ func (g *ddGuest) calls(log string) int {
 	return 0
 }
 
+// ddEntry is an entry of LIST in the script: package:folder:short name of the disk directory.
+type ddEntry struct{ pkg, rel, short string }
+
+// ddList reads LIST from the script itself.
+func ddList(t *testing.T) []ddEntry {
+	t.Helper()
+	b, err := Script(DownloadDisk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := regexp.MustCompile(`(?m)^LIST="([^"]*)"`).FindSubmatch(b)
+	if m == nil {
+		t.Fatal("no LIST in the script")
+	}
+	var list []ddEntry
+	for _, e := range strings.Fields(string(m[1])) {
+		f := strings.Split(e, ":")
+		if len(f) != 3 || f[0] == "" || f[1] == "" || f[2] == "" {
+			t.Fatalf("LIST entry %q is not package:folder:short", e)
+		}
+		list = append(list, ddEntry{f[0], f[1], f[2]})
+	}
+	return list
+}
+
+// ddShort is the directory name of a listed package's disk.
+func ddShort(t *testing.T, pkg string) string {
+	t.Helper()
+	for _, e := range ddList(t) {
+		if e.pkg == pkg {
+			return e.short
+		}
+	}
+	t.Fatalf("%s is not in LIST", pkg)
+	return ""
+}
+
 const (
-	ddDisk  = ddBase + "/" + ddPkg
-	ddInner = ddDisk + "/inner"
-	ddLower = ddMedia + "/" + ddPkg + ddRel
-	ddOver  = ddView + "/" + ddPkg + ddRel
+	ddShortMain = "ak"
+	ddDisk      = ddBase + "/" + ddShortMain
+	ddInner     = ddDisk + "/inner"
+	ddLower     = ddMedia + "/" + ddPkg + ddRel
+	ddOver      = ddView + "/" + ddPkg + ddRel
 )
 
 func (g *ddGuest) wantOnDisk(what string) {
@@ -223,9 +291,26 @@ func (g *ddGuest) wantOnDisk(what string) {
 
 func (g *ddGuest) wantNoDisk(what string) {
 	g.t.Helper()
-	if g.mountedOn(ddInner) || g.mountedOn(ddOver) || g.exists(ddDisk) {
+	if g.mountedOn(ddInner) || g.mountedOn(ddOver) || g.exists(ddDisk) || g.exists(ddBase+"/"+ddPkg) {
 		g.t.Fatalf("%s: a disk is there; mountinfo:\n%s", what, g.read("/proc/self/mountinfo"))
 	}
+}
+
+func TestDownloadDiskIdlePass(t *testing.T) {
+	g := newDDGuest(t)
+	// Each leftover alone must trigger cleanup after an uninstall.
+	for _, p := range []string{ddDisk + "/dl.img", ddBase + "/" + ddPkg + "/dl.img",
+		ddBase + "/." + ddPkg + ".note", ddBase + "/." + ddPkg + ".fails"} {
+		g.write(p, "leftover")
+		g.run("once")
+		if g.exists(p) {
+			t.Fatalf("left %s after uninstall", p)
+		}
+	}
+	checkIdlePass(t, g.path(ddBase), g.run)
+	g.install()
+	g.run("once")
+	g.wantOnDisk("first pass after install")
 }
 
 func TestDownloadDiskNotInstalled(t *testing.T) {
@@ -245,22 +330,155 @@ func TestDownloadDiskNotInstalled(t *testing.T) {
 // Every game on the list gets a disk of its own, on its own folder.
 func TestDownloadDiskEveryListedGame(t *testing.T) {
 	g := newDDGuest(t)
-	pkgs := []string{"com.hypergryph.arknights", "com.hypergryph.arknights.bilibili", "com.hypergryph.endfield"}
-	for n, pkg := range pkgs {
-		g.mkdir("/data/data/" + pkg)
-		g.write("/data/data/"+pkg+".owner", "1019"+string(rune('4'+n))+":1019"+string(rune('4'+n)))
+	list := ddList(t)
+	if len(list) < 3 {
+		t.Fatalf("LIST has %d entries", len(list))
+	}
+	for n, e := range list {
+		g.mkdir("/data/data/" + e.pkg)
+		g.write("/data/data/"+e.pkg+".owner", "1019"+string(rune('4'+n))+":1019"+string(rune('4'+n)))
 	}
 	out := g.run("once")
-	for _, pkg := range pkgs {
-		if !g.mountedOn(ddBase+"/"+pkg+"/inner") || !g.mountedOn(ddView+"/"+pkg+ddRel) {
-			t.Errorf("%s: not on its disk; mountinfo:\n%s", pkg, g.read("/proc/self/mountinfo"))
+	for _, e := range list {
+		if !g.mountedOn(ddBase+"/"+e.short+"/inner") || !g.mountedOn(ddView+"/"+e.pkg+"/"+e.rel) {
+			t.Errorf("%s: not on its disk; mountinfo:\n%s", e.pkg, g.read("/proc/self/mountinfo"))
 		}
-		if !strings.Contains(out, pkg+": disk mounted (new image)") {
-			t.Errorf("%s: output %q", pkg, out)
+		if !strings.Contains(out, e.pkg+": disk mounted (new image)") {
+			t.Errorf("%s: output %q", e.pkg, out)
 		}
 	}
-	if g.calls("mke2fs.log") != len(pkgs) {
+	if g.calls("mke2fs.log") != len(list) {
 		t.Errorf("%d images made", g.calls("mke2fs.log"))
+	}
+}
+
+// The guest's losetup takes an image path of 63 bytes at most (ModAVD/ModAVD#473): the directory of every game is a short
+// name, and the names differ.
+func TestDownloadDiskImagePathsFitLosetup(t *testing.T) {
+	seen := map[string]string{}
+	for _, e := range ddList(t) {
+		img := ddBase + "/" + e.short + "/dl.img"
+		if len(img) > 63 {
+			t.Errorf("%s: %s is %d bytes", e.pkg, img, len(img))
+		}
+		if strings.ContainsAny(e.short, "/. ") {
+			t.Errorf("%s: short name %q", e.pkg, e.short)
+		}
+		if other, dup := seen[e.short]; dup {
+			t.Errorf("%s and %s share the directory %q", e.pkg, other, e.short)
+		}
+		seen[e.short] = e.pkg
+	}
+}
+
+// The Bilibili build of Arknights: its package name made the old image path 70 bytes, which losetup refused.
+func TestDownloadDiskBilibili(t *testing.T) {
+	const pkg = "com.hypergryph.arknights.bilibili"
+	g := newDDGuest(t)
+	g.mkdir("/data/data/" + pkg)
+	g.write("/data/data/"+pkg+".owner", "10195:10195")
+	out := g.run("once")
+	short := ddShort(t, pkg)
+	if !g.mountedOn(ddBase+"/"+short+"/inner") || !g.mountedOn(ddView+"/"+pkg+ddRel) {
+		t.Errorf("not on its disk; mountinfo:\n%s", g.read("/proc/self/mountinfo"))
+	}
+	if !strings.Contains(out, pkg+": disk mounted (new image)") || strings.Contains(out, "does not mount") {
+		t.Errorf("output %q", out)
+	}
+	if st := g.run("status"); !strings.Contains(st, pkg+": on its disk") {
+		t.Errorf("status %q", st)
+	}
+}
+
+// A disk made under the package name (before the short names) moves with the download in it.
+func TestDownloadDiskMigratesOldDirectory(t *testing.T) {
+	oldDir := ddBase + "/" + ddPkg
+	setup := func(g *ddGuest) {
+		g.install()
+		g.launched()
+		g.write(oldDir+"/dl.img", "ext4\n")
+		g.write(oldDir+"/inner/upper/file_1/download/a.downloading", "in flight")
+		g.mkdir(oldDir + "/inner/lower")
+		g.mkdir(oldDir + "/inner/work")
+	}
+
+	g := newDDGuest(t)
+	setup(g)
+	// the image is still attached to a loop device, as after a lost mount
+	g.write("/loops", "/dev/block/loop9: [fd00]:12 ("+oldDir+"/dl.img)\n")
+	out := g.run("once")
+	g.wantOnDisk("migrated")
+	if !strings.Contains(out, "disk mounted (kept image)") || g.calls("mke2fs.log") != 0 {
+		t.Errorf("output %q, %d mke2fs", out, g.calls("mke2fs.log"))
+	}
+	if g.read(ddInner+"/upper/file_1/download/a.downloading") != "in flight" {
+		t.Error("the download in flight is gone")
+	}
+	if g.exists(oldDir) {
+		t.Error("the old directory is still there")
+	}
+	if strings.Contains(g.read("/loops"), oldDir) {
+		t.Errorf("the old loop device is still attached: %q", g.read("/loops"))
+	}
+
+	// both there: the new one rules, the old one goes
+	g = newDDGuest(t)
+	setup(g)
+	g.write(ddDisk+"/dl.img", "ext4\n")
+	g.write(ddInner+"/upper/new.txt", "new")
+	g.run("once")
+	g.wantOnDisk("both directories")
+	if g.exists(oldDir) || g.read(ddInner+"/upper/new.txt") != "new" || g.exists(ddInner+"/upper/file_1") {
+		t.Error("the old directory was not dropped, or the new one was touched")
+	}
+
+	// the old disk is still under the game's folder: left alone, and no second disk beside it
+	g = newDDGuest(t)
+	setup(g)
+	base := g.read("/proc/self/mountinfo") + "\n"
+	g.write(oldDir+"/view", g.root+ddOver+"\n")
+	g.write("/proc/self/mountinfo", base+"50 22 7:56 / "+oldDir+"/inner rw,noatime - ext4 /dev/block/loop9 rw\n"+
+		"51 22 0:60 / "+ddOver+" rw,relatime - overlay overlay rw\n")
+	// the app's data was cleared under it: without the old disk in the way the script would make a disk here
+	g.remove(ddMedia + "/" + ddPkg + "/files")
+	for _, action := range []string{"once", "off"} {
+		g.run(action)
+		if !g.exists(oldDir+"/inner/upper/file_1/download/a.downloading") || g.exists(ddDisk) || g.calls("mke2fs.log") != 0 {
+			t.Errorf("%s: old disk there %v, new directory %v, %d mke2fs", action,
+				g.exists(oldDir+"/inner/upper/file_1/download/a.downloading"), g.exists(ddDisk), g.calls("mke2fs.log"))
+		}
+	}
+
+	// the folder lost its mount (the shared storage came back), the old image is still mounted: the image is let go
+	// and moves, and the download in it carries on
+	g.launched()
+	g.write("/proc/self/mountinfo", base+"50 22 7:56 / "+oldDir+"/inner rw,noatime - ext4 /dev/block/loop9 rw\n")
+	out = g.run("once")
+	g.wantOnDisk("old image still mounted")
+	if !strings.Contains(out, "disk mounted (kept image)") || g.calls("mke2fs.log") != 0 || g.exists(oldDir) ||
+		g.read(ddInner+"/upper/file_1/download/a.downloading") != "in flight" {
+		t.Errorf("output %q, %d mke2fs, old directory %v", out, g.calls("mke2fs.log"), g.exists(oldDir))
+	}
+
+	// the old image does not unmount: nothing is made this pass
+	g = newDDGuest(t)
+	setup(g)
+	g.write("/proc/self/mountinfo", g.read("/proc/self/mountinfo")+"\n50 22 7:56 / "+oldDir+"/inner rw,noatime - ext4 /dev/block/loop9 rw\n")
+	g.write("/umount.fail", oldDir+"/inner")
+	g.run("once")
+	if !g.exists(oldDir+"/dl.img") || g.exists(ddDisk) || g.calls("mke2fs.log") != 0 {
+		t.Error("the old disk could not be let go and something was made or moved")
+	}
+
+	// the game is gone: the old directory does not stay either, with "once" or "off"
+	for _, action := range []string{"once", "off"} {
+		g = newDDGuest(t)
+		g.write(oldDir+"/dl.img", "ext4\n")
+		g.mkdir(oldDir + "/inner")
+		g.run(action)
+		if g.exists(oldDir) || g.exists(ddDisk) {
+			t.Errorf("%s: a disk directory is left", action)
+		}
 	}
 }
 
@@ -437,7 +655,7 @@ func TestDownloadDiskBadImage(t *testing.T) {
 	g.write("/mount.fail", "ext4")
 	out := g.run("once")
 	g.wantNoDisk("image does not mount")
-	if !strings.Contains(out, "the image does not mount, starting a new one") {
+	if !strings.Contains(out, "the image does not mount (mount: failed), starting a new one") {
 		t.Errorf("output %q", out)
 	}
 	g.remove("/mount.fail")
@@ -507,9 +725,172 @@ func TestDownloadDiskCannotBeMade(t *testing.T) {
 	if g.mountedOn(ddInner) || g.mountedOn(ddOver) {
 		t.Errorf("after a failed overlay mount:\n%s", g.read("/proc/self/mountinfo"))
 	}
+	if st := g.run("status"); !strings.Contains(st, "cannot mount the disk on") || !strings.Contains(st, "(mount: failed)") {
+		t.Errorf("status %q", st)
+	}
 	g.remove("/mount.fail")
 	g.run("once")
 	g.wantOnDisk("in the end")
+}
+
+func TestDownloadDiskGivesUpAfterThreeFailures(t *testing.T) {
+	g := newDDGuest(t)
+	g.install()
+	g.launched()
+	g.write("/mke2fs.fail", "dl.img")
+	for i := 0; i < 3; i++ {
+		g.run("once")
+	}
+	if n := g.calls("mke2fs.attempts"); n != 3 {
+		t.Fatalf("%d mke2fs attempts in three passes", n)
+	}
+	want := "the disk failed 3 times, no more tries until the next boot (last: cannot make the image)"
+	if st := g.run("status"); !strings.Contains(st, want) {
+		t.Fatalf("status %q", st)
+	}
+	// later passes do not try, even once the cause is gone
+	g.remove("/mke2fs.fail")
+	for i := 0; i < 3; i++ {
+		g.run("once")
+	}
+	g.wantNoDisk("given up")
+	if n := g.calls("mke2fs.attempts"); n != 3 {
+		t.Errorf("%d mke2fs attempts, want 3", n)
+	}
+	if st := g.run("status"); !strings.Contains(st, want) {
+		t.Errorf("status %q", st)
+	}
+	// the next boot: the daemon clears the count and tries again
+	g.run("daemon")
+	g.wantOnDisk("after the next boot")
+	if st := g.run("status"); !strings.Contains(st, ddPkg+": on its disk") {
+		t.Errorf("status %q", st)
+	}
+}
+
+// The game is uninstalled after the tries ran out. The failed image left no directory, yet the count must go, so the
+// game installed again in the same boot gets its tries back.
+func TestDownloadDiskUninstallAfterGivingUpForgetsFailures(t *testing.T) {
+	g := newDDGuest(t)
+	g.install()
+	g.launched()
+	g.write("/mke2fs.fail", "dl.img")
+	for i := 0; i < 3; i++ {
+		g.run("once")
+	}
+	if n := g.calls("mke2fs.attempts"); n != 3 {
+		t.Fatalf("%d mke2fs attempts in three passes", n)
+	}
+	if !g.exists(ddBase + "/." + ddPkg + ".fails") {
+		t.Fatal("no failure count after three failures")
+	}
+	g.remove("/data/data/" + ddPkg)
+	g.remove(ddMedia + "/" + ddPkg)
+	g.run("once")
+	if g.exists(ddBase+"/."+ddPkg+".fails") || g.exists(ddBase+"/."+ddPkg+".note") {
+		t.Error("the failure count outlived the uninstall")
+	}
+	// installed again, the cause gone: it tries again and the disk is there
+	g.remove("/mke2fs.fail")
+	g.install()
+	g.launched()
+	g.run("once")
+	if n := g.calls("mke2fs.attempts"); n != 4 {
+		t.Errorf("%d mke2fs attempts, want 4 after the reinstall", n)
+	}
+	g.wantOnDisk("reinstalled")
+}
+
+// Even without a disk directory after a failed image creation, off clears both files.
+func TestDownloadDiskOffForgetsFailuresWithoutDisk(t *testing.T) {
+	g := newDDGuest(t)
+	g.install()
+	g.launched()
+	g.write("/mke2fs.fail", "dl.img")
+	g.run("once")
+	g.wantNoDisk("image creation failed")
+	prefix := ddBase + "/." + ddPkg
+	if !g.exists(prefix+".fails") || !g.exists(prefix+".note") {
+		t.Fatal("missing failure count or note after a failure")
+	}
+	if st := g.run("status"); !strings.Contains(st, ddPkg+": cannot make the image") {
+		t.Fatalf("status before off: %q", st)
+	}
+	g.run("off")
+	if g.exists(prefix+".fails") || g.exists(prefix+".note") {
+		t.Error("off left the failure count or note")
+	}
+	if st := g.run("status"); !strings.Contains(st, ddPkg+": nothing done yet") {
+		t.Errorf("status after off: %q", st)
+	}
+}
+
+func TestDownloadDiskFailureCountResetsOnSuccess(t *testing.T) {
+	g := newDDGuest(t)
+	g.install()
+	g.launched()
+	// two failures, a success, two more failures: still trying
+	g.write("/mount.fail", "overlay")
+	g.run("once")
+	g.run("once")
+	g.remove("/mount.fail")
+	g.run("once")
+	g.wantOnDisk("success after two failures")
+	if g.exists(ddBase + "/." + ddPkg + ".fails") {
+		t.Error("the count stays after a success")
+	}
+	g.write("/proc/self/mountinfo", "22 1 253:0 / / ro,relatime - ext4 /dev/root ro\n")
+	g.write("/loops", "")
+	g.write("/mount.fail", "overlay")
+	g.run("once")
+	g.run("once")
+	g.remove("/mount.fail")
+	g.run("once")
+	g.wantOnDisk("two more failures do not end the tries")
+}
+
+func TestDownloadDiskGiveUpIsPerGame(t *testing.T) {
+	g := newDDGuest(t)
+	g.install()
+	g.launched()
+	// a second listed game, installed and launched
+	other := ""
+	for _, e := range ddList(t) {
+		if e.pkg != ddPkg {
+			other = e.pkg
+			break
+		}
+	}
+	if other == "" {
+		t.Skip("one listed game only")
+	}
+	g.mkdir("/data/data/" + other)
+	g.write("/data/data/"+other+".owner", "10195:10195")
+	for _, e := range ddList(t) {
+		if e.pkg != other {
+			continue
+		}
+		p := ddMedia
+		for _, seg := range strings.Split(other+"/"+e.rel, "/") {
+			p += "/" + seg
+			g.mkdir(p)
+			g.write(p+".owner", "10195:1078")
+			g.write(p+".mode", "2770")
+			g.write(p+".label", ddLabel)
+		}
+	}
+	// only the first game's images fail
+	g.write("/mke2fs.fail", "/"+ddShortMain+"/")
+	for i := 0; i < 4; i++ {
+		g.run("once")
+	}
+	st := g.run("status")
+	if !strings.Contains(st, ddPkg+": the disk failed 3 times") {
+		t.Errorf("status %q", st)
+	}
+	if !strings.Contains(st, other+": on its disk") {
+		t.Errorf("the other game is affected: %q", st)
+	}
 }
 
 func TestDownloadDiskOff(t *testing.T) {
@@ -562,5 +943,210 @@ func TestDownloadDiskOff(t *testing.T) {
 	out = g.run("off")
 	if !g.exists(ddInner+"/upper/file_3/c.downloading") || !strings.Contains(out, "disk in use, kept") {
 		t.Errorf("after a refused unmount: output %q", out)
+	}
+}
+
+// Turning the disk off hands its downloads back, but never over a newer download in the plain folder and never by
+// deleting a disk it could not read first.
+func TestDownloadDiskOffKeepsWhatItCannotSafelyMerge(t *testing.T) {
+	g := newDDGuest(t)
+	g.install()
+	g.launched()
+	g.run("once")
+	g.write(ddInner+"/upper/file_1/download/a.downloading", "on the disk")
+	// next boot: nothing mounted, and the game downloaded into the plain folder meanwhile (no root: no disk)
+	g.write("/proc/self/mountinfo", "22 1 253:0 / / ro,relatime - ext4 /dev/root ro\n")
+	g.write("/loops", "")
+	g.write(ddLower+"/file_2/download/b.downloading", "newer, plain")
+	out, err := g.runResult("off")
+	if err == nil {
+		t.Error("off that kept a disk exits 0")
+	}
+	if !g.exists(ddInner+"/upper/file_1/download/a.downloading") || g.exists(ddLower+"/file_1") ||
+		g.read(ddLower+"/file_2/download/b.downloading") != "newer, plain" {
+		t.Errorf("a plain download was overwritten or the disk dropped: %s", out)
+	}
+	if !strings.Contains(out, "a download is under way in the plain folder, keeping it and the disk") {
+		t.Errorf("output %q", out)
+	}
+
+	// the plain download is done: the disk's downloads go back and the disk goes
+	g.remove(ddLower + "/file_2")
+	if out, err = g.runResult("off"); err != nil {
+		t.Fatalf("off: %v: %s", err, out)
+	}
+	g.wantNoDisk("plain download finished")
+	if g.read(ddLower+"/file_1/download/a.downloading") != "on the disk" {
+		t.Error("the disk's download was not handed back")
+	}
+
+	// an image that cannot be read is kept, not taken for an empty one and deleted
+	g.remove(ddLower + "/file_1") // the game took what was handed back
+	g.run("once")
+	g.write(ddInner+"/upper/file_3/c.downloading", "third")
+	g.write("/proc/self/mountinfo", "22 1 253:0 / / ro,relatime - ext4 /dev/root ro\n")
+	g.write("/loops", "")
+	g.write("/mount.fail", "ext4")
+	out, err = g.runResult("off")
+	if err == nil {
+		t.Error("off with an unreadable disk exits 0")
+	}
+	if !g.exists(ddInner + "/upper/file_3/c.downloading") {
+		t.Errorf("the unreadable disk was deleted: %s", out)
+	}
+	if !strings.Contains(out, "cannot read its disk") {
+		t.Errorf("output %q", out)
+	}
+	g.remove("/mount.fail")
+	g.run("off")
+	g.wantNoDisk("after the image could be read")
+	if g.read(ddLower+"/file_3/c.downloading") != "third" {
+		t.Error("the download in the unreadable image was not copied back")
+	}
+
+	// a disk whose contents cannot be listed is kept too: an I/O error must not read as an empty disk
+	g.remove(ddLower + "/file_3") // the game took what was handed back
+	g.run("once")
+	g.write(ddInner+"/upper/file_4/d.downloading", "fourth")
+	g.write("/proc/self/mountinfo", "22 1 253:0 / / ro,relatime - ext4 /dev/root ro\n")
+	g.write("/loops", "")
+	binFind := filepath.Join(filepath.Dir(g.root), "bin", "find")
+	if err := os.WriteFile(binFind, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	out, err = g.runResult("off")
+	if rmErr := os.Remove(binFind); rmErr != nil {
+		t.Fatal(rmErr)
+	}
+	if err == nil {
+		t.Error("off with a disk it cannot list exits 0")
+	}
+	if !g.exists(ddInner + "/upper/file_4/d.downloading") {
+		t.Errorf("the disk it could not list was deleted: %s", out)
+	}
+	if !strings.Contains(out, "cannot list its disk") {
+		t.Errorf("output %q", out)
+	}
+	g.run("off")
+	g.wantNoDisk("after the disk could be listed")
+	if g.read(ddLower+"/file_4/d.downloading") != "fourth" {
+		t.Error("the download in the unlisted image was not copied back")
+	}
+}
+
+// A manager release must let /data go without turning an ordinary shutdown into off.
+func TestDownloadDiskRelease(t *testing.T) {
+	g := newDDGuest(t)
+	g.install()
+	g.launched()
+	g.run("once")
+	g.wantOnDisk("before release")
+	g.write(ddInner+"/upper/a.downloading", "partial")
+	g.write(ddDisk+"/view", g.root+"/elsewhere\n")
+	for range 2 {
+		if out, err := g.runResult("release"); err != nil {
+			t.Fatalf("release: %v: %s", err, out)
+		}
+	}
+	g.run("once") // a pass racing shutdown must not put the disk back
+	if g.read("/umount.log") != ddOver+"\n"+ddInner || g.mountedOn(ddOver) || g.mountedOn(ddInner) ||
+		g.read("/loops") != "" || g.exists("/am.log") {
+		t.Fatalf("mounts after release: %s, unmounts: %s", g.read("/proc/self/mountinfo"), g.read("/umount.log"))
+	}
+	if !g.exists(ddDisk+"/dl.img") || g.read(ddInner+"/upper/a.downloading") != "partial" || g.exists(ddLower+"/a.downloading") {
+		t.Error("release deleted the image, lost the download or copied it back")
+	}
+	g.write("/proc/sys/kernel/random/boot_id", "boot2\n")
+	g.run("daemon")
+	g.wantOnDisk("next boot")
+	if g.calls("mke2fs.log") != 1 || g.read(ddInner+"/upper/a.downloading") != "partial" {
+		t.Error("did not reuse the image")
+	}
+}
+
+func TestDownloadDiskReleaseBusy(t *testing.T) {
+	g := newDDGuest(t)
+	g.install()
+	g.run("once")
+	g.write("/busy", "")
+	g.write("/running", ddUID+"\n")
+	g.write("/shutdown", "0userrequested\n")
+	if out, err := g.runResult("watch"); err == nil || !strings.Contains(out, "disk still busy") || g.exists("/am.log") {
+		t.Fatalf("watcher should not call am during shutdown: %v, %s", err, out)
+	}
+	g.wantOnDisk("view busy")
+	g.remove("/shutdown")
+	g.remove("/busy") // still running, between writes
+	if out, err := g.runResult("release"); err != nil || g.read("/am.log") != "force-stop --user 0 "+ddPkg ||
+		g.read("/umount.log") != ddOver+"\n"+ddInner {
+		t.Fatalf("failed to retry busy view for its owner: %v, %s", err, out)
+	}
+}
+
+func TestDownloadDiskReleaseDuringAndroidShutdown(t *testing.T) {
+	g := newDDGuest(t)
+	g.install()
+	g.run("once")
+	g.write("/running", ddUID+"\n")
+	g.write("/shutting-down", "")
+	g.write("/shutdown", "0userrequested\n")
+	if out, err := g.runResult("watch"); err != nil || g.exists("/am.log") ||
+		g.read("/umount.log") != ddOver+"\n"+ddInner || g.read("/loops") != "" {
+		t.Fatalf("watcher did not wait for Android to stop the owner: %v, %s", err, out)
+	}
+}
+
+func TestDownloadDiskReleaseDoesNotTouchForeignMount(t *testing.T) {
+	g := newDDGuest(t)
+	g.install()
+	g.run("once")
+	g.write("/running", ddUID+"\n")
+	mi := strings.Replace(g.read("/proc/self/mountinfo"), "upperdir="+g.root+ddInner+"/upper", "upperdir=/other", 1)
+	g.write("/proc/self/mountinfo", mi+"\n")
+	if out, err := g.runResult("release"); err == nil || g.exists("/umount.log") || g.exists("/am.log") {
+		t.Fatalf("foreign mount at the same path: %v, %s", err, out)
+	}
+	g.wantOnDisk("unrelated overlay")
+}
+
+func TestDownloadDiskReleaseRacingPass(t *testing.T) {
+	g := newDDGuest(t)
+	g.install()
+	g.run("once")
+	g.mkdir(ddBase + "/.lock")
+	if out, err := g.runResult("release"); err == nil || !g.exists(ddBase+"/.lock") || !strings.Contains(out, "setup still busy") {
+		t.Fatalf("did not respect a pass in progress: %v, %s", err, out)
+	}
+	g.wantOnDisk("setup in progress")
+	g.remove(ddBase + "/.lock")
+	g.write("/shutdown", "1reboot\n")
+	if out, err := g.runResult("watch"); err != nil || g.read("/umount.log") != ddOver+"\n"+ddInner || g.read("/loops") != "" {
+		t.Fatalf("watcher did not retry release at shutdown: %v, %s", err, out)
+	}
+}
+
+func TestDownloadDiskReleaseCancelled(t *testing.T) {
+	g := newDDGuest(t)
+	g.install()
+	g.run("once")
+	g.run("release")
+	g.write("/cancel", "")
+	if out, err := g.runResult("watch"); err != nil || g.calls("mount.log") != 4 ||
+		g.calls("umount.log") != 4 || g.calls("mke2fs.log") != 1 {
+		t.Fatalf("watcher did not remount after a cancelled shutdown and release on a later shutdown: %v, %s", err, out)
+	}
+}
+
+// init may have already unmounted inner. The overlay still pins the loop.
+func TestDownloadDiskReleaseAfterInnerUnmount(t *testing.T) {
+	g := newDDGuest(t)
+	g.install()
+	g.run("once")
+	mi := g.read("/proc/self/mountinfo")
+	g.write("/proc/self/mountinfo", mi[strings.LastIndex(mi, "\n")+1:]+"\n")
+	const other = "/dev/block/loop99: [fd00]:12 (" + ddDisk + "/dl.img.bak)"
+	g.write("/loops", other+"\n"+g.read("/loops")+"\n")
+	if out, err := g.runResult("release"); err != nil || g.read("/umount.log") != ddOver || g.read("/loops") != other {
+		t.Fatalf("wrong view or loop after inner disappeared: %v, %s, loops %q", err, out, g.read("/loops"))
 	}
 }

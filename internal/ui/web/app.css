@@ -234,13 +234,14 @@ h1, h2, h3, p { margin: 0; }
 button, input, select, textarea { font: inherit; color: inherit; }
 button { -webkit-tap-highlight-color: transparent; }
 :focus { outline: none; }
-:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+/* the focus ring only for keyboard use (html.kbd, set in app.js): WebView2 focuses a dialog's first control on open and gives\n   the focus back to the opener on close, which a mouse user saw as an error frame. :where keeps the specificity of the old\n   global rule, so the rules below that turn it off still win. */
+:where(html.kbd) :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 ::selection { background: var(--accent-tint-2); }
 .num { font-variant-numeric: tabular-nums; }
 .muted { color: var(--text-3); }
 .spacer { flex: 1; }
-/* .pill-quiet: the card view's status label for 运行中 and 已关机, kept for screen readers (the list view shows it) */
-.sr-only, .grid:not(.is-list) .pill-quiet {
+/* the card view's status label (.pill) is for screen readers only, in every state: the screen says it (the list view shows it) */
+.sr-only, .grid:not(.is-list) .pill {
   position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden;
   clip: rect(0 0 0 0); white-space: nowrap; border: 0;
 }
@@ -332,7 +333,7 @@ button { -webkit-tap-highlight-color: transparent; }
 /* the 开机失败 / 新建失败 label of a card: it opens 问题反馈 at the task */
 .pill-link { cursor: pointer; }
 .pill-link:hover { box-shadow: inset 0 0 0 1px var(--td); }
-.pill-link:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+html.kbd .pill-link:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 
 
 .bar { position: relative; height: 4px; border-radius: 2px; background: var(--bar-track); overflow: hidden; }
@@ -393,7 +394,7 @@ button { -webkit-tap-highlight-color: transparent; }
 }
 .seg label:hover span { color: var(--text); }
 .seg input:checked + span { background: var(--seg-on); color: var(--text); box-shadow: var(--shadow-seg); }
-.seg input:focus-visible + span { outline: 2px solid var(--focus); outline-offset: 1px; }
+html.kbd .seg input:focus-visible + span { outline: 2px solid var(--focus); outline-offset: 1px; }
 
 .checkbox { display: flex; align-items: flex-start; gap: 10px; cursor: pointer; user-select: none; }
 .checkbox input {
@@ -403,7 +404,7 @@ button { -webkit-tap-highlight-color: transparent; }
 }
 .checkbox input:checked { background: var(--accent-text) var(--tick) center / 14px no-repeat; border-color: var(--accent-text); }
 .checkbox.danger input:checked { background-color: var(--danger); background-image: var(--tick-w); border-color: var(--danger); }
-.checkbox input:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+html.kbd .checkbox input:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 
 /* ---- header ----------------------------------------------------------------------------------------------- */
 
@@ -422,13 +423,30 @@ button { -webkit-tap-highlight-color: transparent; }
 .brand-link { display: flex; align-items: center; gap: 10px; padding: 0; border: 0; background: none; color: inherit; font: inherit; cursor: default; }
 .brand-link:not(:disabled) { cursor: pointer; border-radius: 7px; }
 .brand-link:not(:disabled):hover .brand-name { text-decoration: underline; }
-.brand-link:focus-visible { outline: 2px solid var(--accent, currentColor); outline-offset: 3px; }
+html.kbd .brand-link:focus-visible { outline: 2px solid var(--accent, currentColor); outline-offset: 3px; }
 .brand-name { font-size: 15px; font-weight: 600; letter-spacing: .01em; }
 .brand-ver {
   padding: 2px 8px; border-radius: 6px; background: var(--ver-bg);
   color: var(--text-3); font-size: 12px; font-variant-numeric: tabular-nums;
 }
 .tools { margin-left: auto; display: flex; align-items: center; gap: 8px; min-width: 0; }
+
+.window-controls { display: none; align-self: stretch; margin-right: calc(-1 * max(var(--page-pad), calc((100% - var(--page-max)) / 2 + var(--page-pad)))); }
+.wails-window .window-controls { display: flex; }
+.wails-window .top { -webkit-app-region: drag; app-region: drag; }
+.wails-window .top .tools, .wails-window .top .brand-link, .wails-window .window-controls { -webkit-app-region: no-drag; app-region: no-drag; }
+.window-controls button {
+  display: grid; place-items: center; width: 46px; height: 56px; padding: 0;
+  border: 0; background: transparent; color: var(--text-2); font: 16px/1 'Segoe Fluent Icons', 'Segoe MDL2 Assets', sans-serif;
+  cursor: pointer; transition: background-color .15s ease, color .15s ease;
+}
+.window-controls button:hover { background: var(--surface-2); color: var(--text); }
+.window-controls button:active { background: var(--line); }
+.window-controls button:last-child:hover { background: #c42b1c; color: #fff; }
+.window-controls button:last-child:active { background: #8b1a10; color: #fff; }
+.wails-window #windowMinimize { --wails-non-client-region: minimize; }
+.wails-window #windowMaximize { --wails-non-client-region: maximize; }
+.wails-window #windowClose { --wails-non-client-region: close; }
 
 .tchip {
   display: inline-flex; align-items: center; gap: 8px; min-width: 0;
@@ -554,6 +572,9 @@ button { -webkit-tap-highlight-color: transparent; }
 
 .prog { position: absolute; z-index: 2; display: none; flex-direction: column; gap: 8px; }
 .screen.busy .prog { display: flex; }
+.card[data-status="creating"] .prog-row .spin,
+.is-list .card[data-status="creating"] .pill,
+.is-list .card[data-status="creating"] .act-power { display: none; }
 .screen.busy:not(.has-shot) .ph { padding-bottom: 46px; }
 .screen.busy:not(.has-shot) .ph-text { display: none; }
 .screen:not(.has-shot) .prog { left: 14%; right: 14%; bottom: 14%; align-items: stretch; }
@@ -575,17 +596,19 @@ button { -webkit-tap-highlight-color: transparent; }
   padding: 0; border: 0; border-radius: inherit; background: transparent; cursor: pointer;
 }
 .screen.has-shot .peek { display: flex; }
-.peek-chip {
-  display: inline-flex; align-items: center; gap: 6px;
-  padding: 8px 12px; border-radius: 999px;
-  background: rgba(22, 13, 10, .62); color: #FDEFDC; font-size: 12px;
+.peek .ic {
+  width: 28px; height: 28px; padding: 6px; border-radius: 999px;
+  background: rgba(22, 13, 10, .62); color: #FDEFDC;
   backdrop-filter: blur(6px);
   opacity: 0; transform: translateY(4px);
   transition: opacity .16s var(--ease), transform .16s var(--ease);
 }
-.peek:hover .peek-chip, .peek:focus-visible .peek-chip { opacity: 1; transform: none; }
-.peek:focus-visible { outline-offset: -3px; }
-.screen.busy .peek-chip { display: none; }
+.screen:hover .peek .ic, .screen:focus-visible .peek .ic { opacity: 1; transform: none; }
+.screen:focus-visible { outline-offset: -3px; }
+.screen.busy .peek .ic { display: none; }
+.screen[role="button"] { cursor: pointer; }
+.screen[aria-disabled="true"] { cursor: default; }
+.ph-tile > .ic { width: 25px; height: 25px; color: var(--ph-num); }
 
 .card-body { display: flex; flex-direction: column; gap: 8px; padding: 10px 4px 0; flex: 1; }
 .card-head { display: flex; align-items: flex-start; gap: 12px; }
@@ -600,44 +623,63 @@ button { -webkit-tap-highlight-color: transparent; }
 /* the title and, when 按应用走代理 is on, its mark (a button: it opens the dialog) */
 .card-tline { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .card-tline .card-title { min-width: 0; }
-/* Card view: the name takes the rest of the title line, so the marks sit at its right end, where the status label is
-   (left of the label when it shows: the gap to it is the head's 8px). The head keeps the label's height (22px + the
-   label's 1px margin) whether or not the label is in the flow, so the card is the same height in every state. The list
+/* Card view: the name takes the rest of the title line, so the marks sit at its right end. The status label is out of the
+   flow in every state; the head keeps a fixed height (23px), so the card is the same height in every state. The list
    view's title is a grid cell: its marks follow the name. */
 .grid:not(.is-list) .card-head { gap: 8px; min-height: 23px; }
 .grid:not(.is-list) .card-tline .card-title { flex: 1; }
+.grid:not(.is-list) .card-actions { display: none; }
+.grid:not(.is-list) .card-body { gap: 4px; }
+.grid:not(.is-list) .card-meta { margin-top: 0; }
+.grid:not(.is-list) .card-cfg { line-height: 1.25; }
+.grid:not(.is-list) .card-meta .act-more { width: 18px; height: 18px; border-radius: 5px; }
 /* Marks after the instance name in the card's title line: one rule for all of them, kept in cards.js next to where they are
    built (the same text is there).
-   Every mark is a single-glyph block: 18px square, with exactly one capital letter (10px cap height, 4px above and 4px
-   below at 1x) or one 12px icon (3px around it) in it. No words and no second letter; what a mark means goes in its
+   Every mark is a single glyph in an 18px cell with a 1px --line-2 frame (inset box-shadow, radius 5px) and no background colour: exactly one capital
+   letter (14px, 600, 10px cap height, 4px above and below at 1x) or one icon in it, whose ink is 10px too (y 4–14). The colour is --text-2
+   (--tf for the adb tag and for a proxy mark in tone-warn / tone-err). The two marks that are buttons (cat head, A) darken their frame to --text-3 on hover. No words and no second letter; what a mark means goes in its
    title and aria-label. Today: cat head = 按应用走代理, G = Google Play 商店,
-   K = KernelSU, monitor with a slash = 无头 (headless).
+   K = KernelSU, monitor with a slash = 无头 (headless), 14 / 17 = the Android version (17 = 新引擎（预览）), the question mark = 引擎不明, A = copy the ADB address.
    Always-there marks come first, marks that follow the run state come last, so one appearing never pushes the others.
-   In the card view they are at the right end of the title line. The card view does not write 运行中 or 已关机 (the
-   screen and the power button say it): the status label shows only for the states in between and the failed ones, and
-   for the other two it is for screen readers only (.pill-quiet).
-   The card view is the title and one config line: a new state is another single-glyph block or a hover text, not a word
+   In the card view they are at the right end of the title line. The card view shows no status label in any state (the
+   screen says it: the picture, 未开机, the progress, 开机失败 / 新建失败); the label is for screen readers only (.sr-only).
+   The card view is the title and one config line: a new state is another single glyph or a hover text, not a word
    and not a line. The cat head is the only mark that is a button (it opens the proxy dialog) and the only one that
-   can have a state colour (--tb / --tf from .tone-*), and only when something is wrong (tone-warn, tone-err): while the
+   can have a state colour (--tf from .tone-*; the icon only, never a background), and only when something is wrong (tone-warn, tone-err): while the
    proxy works it looks like the others; the others are static. */
-.pmark, .smark, .kmark, .hmark {
+.pmark, .kmark, .hmark {
   display: inline-flex; align-items: center; justify-content: center; flex: none;
   width: 18px; height: 18px; padding: 0; border: 0; border-radius: 5px;
-  background: var(--sunken); color: var(--text-2);
+  background: none; color: var(--text-2); box-shadow: inset 0 0 0 1px var(--line-2);
+}
+/* the engine marks are the same 18px cell as the others */
+.nmark, .umark {
+  display: inline-flex; align-items: center; justify-content: center; flex: none;
+  width: 18px; height: 18px; padding: 0; border: 0; border-radius: 5px;
+  background: none; color: var(--text-2); box-shadow: inset 0 0 0 1px var(--line-2);
 }
 .pmark { cursor: pointer; }
-.pmark.tone-warn, .pmark.tone-err { background: var(--tb); color: var(--tf); }
-.pmark:hover { box-shadow: inset 0 0 0 1px var(--td, var(--text-3)); }
-.pmark:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
-.pmark .ic, .hmark .ic { width: 12px; height: 12px; }
-.smark, .kmark { font-size: 13px; font-weight: 600; line-height: 1; }
+.pmark.tone-warn, .pmark.tone-err { color: var(--tf); }
+.pmark:hover { box-shadow: inset 0 0 0 1px var(--text-3); } /* the two marks that are buttons: the frame darkens on hover */
+html.kbd .pmark:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+/* every mark is 10px of ink (the capital height of the 14px letters), y 4–14 of the 18px box: the monitor drawing is 12.5px tall at 16px,
+   so it is drawn at 12.83px; the cat head is 11.04px tall at 16px, so it is drawn at 14.5px (the same centre). */
+.pmark .ic { width: 14.5px; height: 14.5px; }
+.hmark .ic { width: 12.83px; height: 12.83px; }
+.umark .ic { width: 12.83px; height: 12.83px; }
+.kmark { font-size: 14px; font-weight: 600; line-height: 1; }
+.nmark { font-size: 14px; font-weight: 600; line-height: 1; }
+/* The Android version (14 / 17, one digit when ANDROID_BADGE_DIGITS is 1 in cards.js): two 14px digits are about 15.4–16.8px
+   ink (0.55–0.6em each), so the box may grow from the 18px cell to what they need plus 2px each side; it never gets narrower
+   than 18px (one digit looks as it did), never wraps, and keeps the 18px height, so the line and the card do not change height. */
+.nmark { width: auto; min-width: 18px; padding-inline: 2px; white-space: nowrap; font-variant-numeric: tabular-nums; }
 /* A letter is centred on its capitals, not on its line box: the font leaves more room above the capitals than below the
-   baseline, so a flex-centred G sat 1.5px low. font-size-adjust fixes the capital height at 10px whatever the font
+   baseline, so a flex-centred letter sat low. font-size-adjust fixes the capital height at 10px whatever the font
    (a 14px size scaled to cap-height 10/14), text-box trims the line to cap height and baseline, and the 4px padding
-   leaves 4px below. The two marks become blocks because text-box does not reach the anonymous box inside a flex
+   leaves 4px below. The letters become blocks (the A of the ADB tag is the same, in its own rule below) because text-box does not reach the anonymous box inside a flex
    container. A browser without either property keeps the flex centring above. */
 @supports (text-box: trim-both cap alphabetic) and (font-size-adjust: cap-height 0.7) {
-  .smark, .kmark {
+  .kmark, .nmark {
     display: block; text-align: center;
     font-size: 14px; font-size-adjust: cap-height 0.7143;
     padding-top: 4px;
@@ -648,16 +690,30 @@ button { -webkit-tap-highlight-color: transparent; }
 .grid:not(.is-list) .card-sub { display: none; }
 
 .adb-tag {
-  flex: none; height: 20px; padding: 0 7px;
-  border: 0; border-radius: 999px;
-  background: var(--tb); color: var(--tf);
-  font-size: 11px; font-weight: 600; line-height: 1; cursor: pointer;
+  display: inline-grid; place-items: center; flex: none; width: 18px; height: 18px; padding: 0;
+  border: 0; border-radius: 5px; box-shadow: inset 0 0 0 1px var(--line-2);
+  background: none; color: var(--tf); font-family: inherit;
+  cursor: pointer;
+  font-size: 14px; font-weight: 600; line-height: 1;
 }
-.adb-tag:hover { box-shadow: inset 0 0 0 1px var(--td); }
+@supports (text-box: trim-both cap alphabetic) and (font-size-adjust: cap-height 0.7) {
+  .adb-tag {
+    display: block; text-align: center;
+    font-size-adjust: cap-height 0.7143;
+    text-box: trim-both cap alphabetic; /* a button centres its 10px of cap height itself: 4px above and below, so no padding-top here */
+  }
+}
+.adb-tag:hover { box-shadow: inset 0 0 0 1px var(--text-3); }
 .adb { display: none; }
 .adb-addr { color: var(--text-2); white-space: nowrap; font-family: var(--mono); font-size: 12px; font-variant-numeric: tabular-nums; }
 
 .card-actions { display: flex; align-items: center; gap: 4px; padding: 10px 4px 4px; margin-top: auto; }
+
+/* card view: the card's own bottom row, 开机 / 关机 and 显示, two equal buttons (ModAVD/ModAVD#663); the list row keeps
+   its own power and view buttons */
+.card-power-row { display: none; }
+.grid:not(.is-list) .card-power-row { display: flex; gap: 8px; padding: 10px 4px 0; margin-top: auto; }
+.card-power-row .btn { flex: 1 1 0; min-width: 0; }
 
 /* list view: the same card elements as 56px rows in one surface; the screen and thumbnails are left out */
 .grid.is-list {
@@ -677,10 +733,10 @@ button { -webkit-tap-highlight-color: transparent; }
 .is-list .card:first-child { border-top: 0; }
 .is-list .card:hover { background: var(--hover); box-shadow: none; }
 .is-list .screen, .is-list .adb-tag, .is-list .card-actions .spacer { display: none; }
-.is-list .card-body, .is-list .card-head, .is-list .card-actions { display: contents; }
+.is-list .card-body, .is-list .card-head, .is-list .card-meta, .is-list .card-actions { display: contents; }
 .is-list .pill { grid-area: pill; justify-self: start; margin: 0; }
 .is-list .card-titles { grid-area: title; }
-.is-list .card-meta { grid-area: cfg; margin: 0; }
+.is-list .card-cfg { grid-area: cfg; margin: 0; }
 .is-list .adb { grid-area: adb; display: flex; align-items: center; gap: 4px; }
 .is-list .act-power { grid-area: power; }
 .is-list .act-view { grid-area: view; }
@@ -796,7 +852,7 @@ dialog > .toasts .toast.out { animation-name: toast-out-left; }
 }
 .menu-item > .ic { color: var(--text-3); }
 .menu-item:hover, .menu-item:focus-visible { background: var(--hover); outline: none; }
-.menu-item:focus-visible { box-shadow: inset 0 0 0 2px var(--focus); }
+html.kbd .menu-item:focus-visible { box-shadow: inset 0 0 0 2px var(--focus); }
 .menu-item[aria-disabled="true"] { color: var(--text-3); opacity: .55; cursor: default; }
 .menu-item[aria-disabled="true"]:hover { background: transparent; }
 .menu-item.danger, .menu-item.danger > .ic { color: var(--err); }
@@ -834,6 +890,93 @@ dialog > .toasts .toast.out { animation-name: toast-out-left; }
   padding: 12px 20px 12px 24px; border-top: 1px solid var(--line); background: var(--surface-2);
 }
 .dlg-foot .left { margin-right: auto; }
+.keymap-profiles { display: grid; gap: 12px; }
+fieldset.keymap-profiles { border: 0; padding: 0; margin: 0 0 16px; min-width: 0; }
+.keymap-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.keymap-view { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.keymap-view label, .keymap-profiles > label:has(input[type="text"], select) { display: grid; gap: 4px; }
+.dlg-vendor-keymap { --w: 800px; }
+.dlg-next-keymap { --w: 740px; }
+.keymap-preview-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.keymap-preview-head strong { overflow-wrap: anywhere; }
+.dlg-keymap-points { --w: 840px; }
+.keymap-points { display: grid; grid-template-columns: minmax(185px, 1fr) minmax(0, 2fr); gap: 18px; }
+.keymap-point-list { max-height: min(56vh, 440px); overflow: auto; }
+.keymap-point-list .btn {
+  display: grid; width: 100%; height: auto; padding: 9px 12px; gap: 4px;
+  justify-items: start; justify-content: stretch; text-align: left; white-space: normal; overflow-wrap: anywhere;
+}
+.keymap-point-list span { font-size: 12px; color: var(--text-2); }
+.keymap-point-list [aria-pressed="true"] { background: var(--surface-2); color: var(--accent-text); border-color: currentColor; }
+.keymap-point-view { display: grid; align-content: start; gap: 12px; }
+.keymap-map { border: 1px solid var(--line); background: var(--surface-2); border-radius: 10px; overflow: hidden; }
+.keymap-map canvas { display: block; margin: auto; max-width: 100%; max-height: 42vh; }
+.keymap-point-detail { overflow-wrap: anywhere; }
+.keymap-point-detail p { font: 13px/1.6 var(--mono); max-height: 8em; overflow: auto; margin-top: 6px; }
+@media (max-width: 600px) {
+  .keymap-points { grid-template-columns: minmax(0, 1fr); }
+  .keymap-point-list { max-height: 26vh; }
+}
+.dlg-vendor-keymap .keymap-profiles { gap: 10px; }
+.dlg-vendor-keymap .dlg-sub:empty { display: none; }
+.keymap-filters { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.keymap-filters .input { width: 10em; }
+.keymap-filters .dlg-sub { margin: 0; }
+.keymap-profiles .keymap-macro { height: auto; min-height: 6em; font-family: Consolas, monospace; resize: vertical; }
+.vendor-keymap-report { max-height: clamp(160px, 100vh - 515px, 300px); overflow: auto; scroll-padding-top: 36px; }
+.vendor-keymap-report th:nth-child(2) { min-width: 7em; }
+.vendor-keymap-report table { width: 100%; border-collapse: collapse; }
+.vendor-keymap-report :is(th, td) { text-align: left; vertical-align: top; padding: 6px; border-bottom: 1px solid var(--line); }
+.vendor-keymap-report thead th { position: sticky; top: 0; background: var(--surface); white-space: nowrap; }
+.vendor-keymap-report tbody tr:focus { outline: 2px solid var(--accent-text); outline-offset: -2px; }
+.keymap-reference { background: none; border: 0; padding: 0; color: var(--accent-text); cursor: pointer; text-decoration: underline; }
+.dlg-keymap-macros { --w: 1080px; }
+.macro-toolbar .input { flex: 1; min-width: 140px; width: auto; }
+.macro-selection { max-height: 45vh; overflow: auto; }
+.macro-selection label { display: block; padding: 10px 6px; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+.macro-selection label:hover { background: var(--surface-2); }
+.macro-selection .dlg-sub { display: block; margin-left: 24px; }
+.macro-grid { display: grid; grid-template-columns: minmax(0, 2fr) minmax(278px, 1fr); gap: 20px; }
+.macro-content, .macro-main, .macro-side, .macro-bindings { min-width: 0; }
+.macro-main, .macro-side, .macro-bindings, .macro-steps { display: grid; gap: 10px; align-content: start; }
+.dlg-keymap-macros .dlg-foot { flex-wrap: wrap; }
+.keymap-profiles pre { font: 13px/1.6 var(--mono); overflow: auto; }
+.macro-heading, .macro-player, .macro-trigger, .macro-links > div { display: flex; align-items: center; gap: 8px; }
+.macro-heading label { display: grid; align-items: center; grid-template-columns: auto 1fr; gap: 8px; min-width: 0; flex: 1; }
+.macro-heading .dlg-sub { margin: 0; }
+.macro-trigger .keymap-actions { flex: 1; }
+.macro-trigger [aria-pressed="true"] { border-color: var(--accent-text); color: var(--accent-text); }
+.macro-phases { display: flex; align-items: center; gap: 12px; }
+.macro-phases .input { width: auto; }
+.macro-phases .dlg-sub { margin: 0; }
+.macro-stage { border: 1px solid var(--line); border-radius: 10px; background: var(--surface-2); overflow: hidden; }
+.macro-stage canvas { display: block; margin: 0 auto; max-width: 100%; max-height: 194px; cursor: crosshair; }
+.macro-stage .macro-timeline { width: 100%; cursor: ew-resize; touch-action: none; border-top: 1px solid var(--line); }
+.macro-player { padding: 8px; border-top: 1px solid var(--line); }
+.macro-player input { flex: 1; min-width: 36px; accent-color: var(--accent); }
+.macro-time { font: 12px var(--mono); }
+.macro-table { max-height: min(42vh, 390px); overflow: auto; scroll-padding-top: 34px; }
+.macro-table table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+.macro-table :is(td,th) { padding: 5px 4px; border-bottom: 1px solid var(--line); text-align: left; }
+.macro-table th { font-size: 12px; font-weight: 500; color: var(--text-2); }
+.macro-table thead th { position: sticky; top: 0; z-index: 1; background: var(--surface-2); white-space: nowrap; }
+.macro-table tbody tr:focus-within { background: var(--surface-2); }
+.macro-table .input { padding: 0 5px; height: 31px; min-width: 46px; }
+.macro-table select.input { min-width: 8.5em; }
+.macro-table td:nth-child(3) { width: 62px; }
+.macro-table td:nth-child(5) { width: 88px; }
+.macro-actions, .macro-point { display: flex; gap: 4px; }
+.macro-point + .macro-point { margin-top: 4px; }
+.macro-actions button { width: 26px; height: 28px; font-size: 16px; }
+.macro-actions button:disabled { opacity: .35; }
+.macro-links { max-height: 115px; overflow: auto; }
+.macro-links:empty { display: none; }
+.macro-links > div { justify-content: space-between; border-bottom: 1px solid var(--line); }
+.macro-links span { min-width: 0; overflow-wrap: anywhere; }
+@media (max-width: 960px) {
+  .macro-grid { grid-template-columns: minmax(0, 1fr); }
+  .macro-side { grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr)); }
+}
 .foot-note { margin-right: auto; color: var(--text-3); font-size: 12px; font-variant-numeric: tabular-nums; }
 
 .drawer {
@@ -862,6 +1005,8 @@ dialog > .toasts .toast.out { animation-name: toast-out-left; }
 .select-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
 .select-grid > label { display: grid; gap: 4px; min-width: 0; color: var(--text-2); font-size: 12px; }
 .select-grid .select { min-width: 0; padding-right: 26px; }
+.performance-slot { display: contents; }
+.select-grid .input { min-width: 0; width: 100%; }
 @container (min-width: 296px) {
   .select-grid { grid-template-columns: repeat(2, minmax(0, 1fr)) minmax(0, 1.25fr); }
 }
@@ -917,9 +1062,36 @@ dialog > .toasts .toast.out { animation-name: toast-out-left; }
 .game-resource-folder { display: flex; align-items: baseline; gap: .4rem; }
 .dlg-update .dlg-body { display: grid; gap: 12px; }
 .upd-panel { display: grid; gap: 12px; }
-.upd-msg { margin: 0; color: var(--text); }
-.upd-cdk { display: flex; gap: 8px; align-items: center; }
-.upd-cdk .input { flex: 1; min-width: 0; }
+.dlg-manager-settings { --w: 660px; height: auto; }
+.dlg-manager-settings .fields { grid-template-columns: 9rem minmax(0, 1fr); align-items: center; }
+.dlg-manager-settings .f-label { padding-top: 0; }
+.dlg-manager-settings .select { width: 100%; }
+.usage:not(:empty) { margin-top: 12px; padding: 12px 16px; border-radius: 8px; background: var(--sunken); font-variant-numeric: tabular-nums; }
+.usage-row, .usage summary { padding-block: 4px; overflow-wrap: anywhere; }
+.usage-row { display: flex; justify-content: space-between; gap: 8px; }
+.usage-row > span { flex: none; }
+.usage > .usage-row:first-child { font-weight: 600; }
+.usage > .usage-row:nth-child(2) { margin-bottom: 8px; padding-bottom: 10px; border-bottom: 1px solid var(--line); }
+.usage details { margin-inline-start: 1em; color: var(--text-2); }
+.usage summary { cursor: pointer; }
+.usage summary span { float: right; margin-inline-start: 8px; }
+.usage details .usage-row { margin-inline-start: 1.2em; }
+.usage-warning { color: var(--danger); }
+.upd-source-choice { grid-column: 2; }
+.upd-version { font-variant-numeric: tabular-nums; }
+.upd-actions, .upd-inline { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.upd-inline .input { flex: 1; min-width: min(100%, 12rem); }
+.upd-root { flex-wrap: nowrap; }
+.upd-root .diag-path { margin: 0; flex: 1; min-width: 0; }
+.upd-root .btn { flex: none; }
+.upd-progress { display: grid; gap: 8px; }
+.upd-progress[hidden] { display: none; }
+.upd-progress progress { width: 100%; accent-color: var(--bar-fill); }
+.upd-progress [role="status"] { white-space: pre-line; }
+@media (max-width: 540px) {
+  .dlg-manager-settings .fields { grid-template-columns: minmax(0, 1fr); }
+  .upd-source-choice { grid-column: 1; }
+}
 .upd-dot { background: var(--err); min-width: 8px; height: 8px; padding: 0; }
 /* 按应用走代理 */
 .dlg-proxy { --w: 520px; }
@@ -974,7 +1146,7 @@ dialog > .toasts .toast.out { animation-name: toast-out-left; }
 .group::before { content: ""; margin-bottom: -1px; }
 .group + .group { margin-top: 8px; }
 .row { padding: 10px 12px; border-top: 1px solid var(--line); }
-.group .row:focus-visible, .fold-head:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--focus); }
+html.kbd .group .row:focus-visible, html.kbd .fold-head:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--focus); }
 .row-title { min-width: 0; color: var(--text); font-size: 14px; overflow-wrap: anywhere; }
 /* what a row found and what to do: all of it (an item that did not pass says what to do, and that is the point of the
    row); a passed item, folded away in 其余 N 项已通过, keeps to three lines */
@@ -1026,6 +1198,8 @@ dialog > .toasts .toast.out { animation-name: toast-out-left; }
 .ksu-files { margin: 0; padding-left: 20px; font-size: 13px; }
 .ksu-files:empty { display: none; }
 .store-opt { display: flex; flex-direction: column; gap: 8px; padding-top: 12px; border-top: 1px solid var(--line); }
+.legacy-list { margin: 0; padding-left: 20px; font-size: 13px; }
+.legacy-list:empty { display: none; }
 .store-choose .f-hint, .store-own { margin-left: 28px; }
 .store-choose .checkbox input:disabled { opacity: .5; cursor: default; }
 /* 批量删除 (ModAVD#240): the instances to tick */
@@ -1108,7 +1282,9 @@ dialog > .toasts .toast.out { animation-name: toast-out-left; }
 /* viewer: the dialog hugs the 16:9 frame (no side bands), the keys sit in the title row */
 .dlg-viewer { --w: min(1180px, calc((100vh - 176px) * 16 / 9 + 40px)); }
 .dlg-viewer .dlg-body { padding: 0 20px 20px; overflow: hidden; scrollbar-gutter: auto; }
-.viewer-tools { display: flex; align-items: center; gap: 12px; flex: none; margin-top: -2px; }
+.viewer-tools { display: flex; align-items: center; gap: 8px 12px; flex: none; flex-wrap: wrap; margin-top: -2px; }
+.viewer-rate { display: inline-flex; align-items: center; gap: 8px; font-size: 12px; }
+.viewer-rate input { width: 88px; }
 .viewer-frame {
   position: relative; width: 100%; max-height: calc(100vh - 176px); aspect-ratio: 16 / 9; margin: 0 auto;
   border-radius: 10px; overflow: hidden; background: #120D0B; cursor: crosshair; user-select: none;
@@ -1132,9 +1308,6 @@ dialog > .toasts .toast.out { animation-name: toast-out-left; }
   animation: ripple .55s var(--ease) forwards;
 }
 .navkeys { display: flex; gap: 4px; }
-.viewer-status { display: inline-flex; align-items: center; gap: 8px; color: var(--text-3); font-size: 12px; white-space: nowrap; }
-.live-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ok-dot); }
-.live-dot.off { background: var(--idle-dot); }
 
 /* logs */
 .dlg-logs { --w: 1080px; }
@@ -1192,7 +1365,7 @@ dialog > .toasts .toast.out { animation-name: toast-out-left; }
     grid-template-columns: 84px minmax(0, 1fr) 190px 86px auto 32px;
     grid-template-areas: "pill title adb power view more" ". notes notes notes notes notes";
   }
-  .is-list .card-meta { display: none; }
+  .is-list .card-cfg { display: none; }
   .is-list .skel .sk-cfg { display: none; }
 }
 @media (max-width: 760px) {

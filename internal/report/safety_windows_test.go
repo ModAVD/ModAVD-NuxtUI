@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"modavd/internal/i18n"
 	"modavd/internal/root"
 )
 
@@ -35,6 +36,19 @@ func hasEntryPrefix(names []string, prefix string) bool {
 		}
 	}
 	return false
+}
+
+func TestCollectEnglishKeepsChineseSummaryInZip(t *testing.T) {
+	defer i18n.Set(i18n.Current())
+	i18n.Set(i18n.English)
+	useGoldenZone(t, "full")
+	f := newFixture(t, "full", testTempDir(t), "")
+	guardDials(t, f.adbPort)
+	res, _, files := runCollect(t, f)
+	summary := summaryOf(t, files)
+	if summary != res.Summary || !strings.Contains(summary, PrivacyNote) || !strings.Contains(summary, "收集耗时：0.0 秒") {
+		t.Error("summary.txt should match the original Chinese report")
+	}
 }
 
 func TestCollectNeverTakesDiskImagesOrMasData(t *testing.T) {
@@ -214,6 +228,12 @@ func TestCollectDetectsRunningInstance(t *testing.T) {
 		}
 		f.sc.Processes = ps
 		f.sc.Processes[0].CommandLine = `qemu-system-x86_64.exe -avd "MAS_3" -port 20030 -no-window`
+		// The same qemu's registration must name the instance and endpoint its command line now does.
+		regPath := filepath.Join(f.env["LOCALAPPDATA"], "Temp", "avd", "running", "pid_4100.ini")
+		if err := os.WriteFile(regPath, []byte("[Global]\r\navd.dir = "+
+			filepath.Join(f.root, root.AvdDir, "mas_3.avd")+"\r\nport.serial=20030\r\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
 		_, _, files := runCollect(t, f)
 		if s := summaryOf(t, files); !strings.Contains(s, "\r\nMAS_3（pid 4100，emulator-20030）：\r\n  截图：失败，退出码 0 \r\n") {
 			t.Errorf("live section:\n%s", s[strings.Index(s, "== 现场 =="):])
