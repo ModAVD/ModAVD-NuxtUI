@@ -9,6 +9,7 @@
   "命令行参数不对：%v\n\n%v": "Invalid command-line arguments: %v\\n\\n%v",
   "和 --start 一起用：实例开好后打开这个应用（包名，或 包名/Activity），等它到前台": "Use with --start: once the instance is up, open this app (a package name, or package/Activity) and wait until it is in front",
   "多余的参数：%v\n\n%v": "Unexpected arguments: %v\\n\\n%v",
+  "如果刚启动管理器，请等十几秒再试。关闭窗口后，管理器可能仍在运行。请从系统托盘退出这个目录下先打开的管理器（如 FlutterUI），再打开 NuxtUI。": "If you just started the manager, wait about ten seconds and try again. Closing the window may leave it running. Quit the manager you opened first for this folder (such as FlutterUI) from the system tray, then open NuxtUI.",
   "实例编号": "Instance number",
   "实例编号 %q 不对（写成 3 或 mas_3，只能是 0–9，5 除外）": "Invalid instance number %q (write 3 or mas_3; only 0-9, except 5)",
   "已有管理器在运行，但读不到它的地址: %v": "A manager is already running, but its address cannot be read: %v",
@@ -44,7 +45,7 @@
   "请关掉已经打开的管理器页面，等一分钟后再打开；还不行就在活动监视器里结束 ModAVD 管理器。": "Close the open manager page, wait a minute, and open it again. If that does not help, end the ModAVD manager in Activity Monitor.",
   "请已运行的管理器开实例 %d 失败: %v": "Asking the running manager to start instance %d failed: %v",
   "调试": "Debug",
-  "这个根目录的 ModAVD 管理器已经在运行，但找不到它的地址。\n\n%v\n\n根目录：%v": "The ModAVD manager for this root folder is already running, but its address cannot be found.\\n\\n%v\\n\\nRoot folder: %v",
+  "这个根目录的 ModAVD 管理器已经在运行，但找不到它的地址。\n\n%v\n\n根目录：%v": "The ModAVD manager for this root folder is already running, but its address cannot be found.\n\n%v\n\nRoot folder: %v",
   "通知已运行的管理器打开窗口失败，改为本地打开: %v": "Failed to ask the running manager to open its window; falling back to local launch: %v",
   "错误": "Error"
 }
