@@ -351,7 +351,9 @@ func reopen(r *root.Root, noWindow, chromeWindow bool, log *logx.Logger, id upda
 	if err != nil {
 		log.Errorf("已有管理器在运行，但读不到它的地址: %v", err)
 		advice := "请关掉已经打开的管理器窗口，等十几秒后再打开；还不行就在任务管理器里结束 ModAVD.exe。"
-		if runtime.GOOS == "darwin" {
+		if runtime.GOOS == "windows" {
+			advice = "如果刚启动管理器，请等十几秒再试。关闭窗口后，管理器可能仍在运行。请从系统托盘退出这个目录下先打开的管理器（如 FlutterUI），再打开 NuxtUI。"
+		} else if runtime.GOOS == "darwin" {
 			advice = "请关掉已经打开的管理器页面，等一分钟后再打开；还不行就在活动监视器里结束 ModAVD 管理器。"
 		}
 		fatal("这个根目录的 ModAVD 管理器已经在运行，但找不到它的地址。\n\n" + advice + "\n\n根目录：" + r.Dir)

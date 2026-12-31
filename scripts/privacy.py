@@ -5,6 +5,7 @@ exact upstream file path. New strings still fail; no surname-wide exemption.
 """
 import argparse
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,7 @@ import re
 import subprocess
 import sys
 import tarfile
+import zipfile
 
 # Only generic rules live in this file. Rules that name private identifiers
 # (real name, private email, hostname, local directories) sit in a
@@ -24,6 +26,7 @@ PUBLIC_RULES = {
     "user-path": (r"[a-z]:[\\/]+Users[\\/]+[^\\/\s\"'<>|]+", ["Users"]),
 }
 PRIVATE_RULES_ENV = "MODAVD_PRIVATE_RULES"
+OWN_HOME = "own-home"
 
 
 def load_rule_specs(private_file):
@@ -39,10 +42,30 @@ def load_rule_specs(private_file):
     return specs, True
 
 
-def use_rules(private_file):
-    """Build the matchers from the public rules plus `private_file` (None: public rules only)."""
+def own_home_rule(home=None):
+    """A rule for the home folder of whoever runs this, for a computer that must not have the private rules. `user-path`
+    finds C:\\Users\\<anybody> already, but reviewed upstream files are excused from it, and it wants a drive letter. This one
+    is a rule of its own, so that no exception for another one covers it, and takes any spelling: /c/Users/<name>, doubled
+    backslashes, %5C and %2F, the 8.3 name. Its own exceptions have to pin the file (allowed_exception). A home folder that
+    cannot be told from other text is an error, not a rule that finds nothing."""
+    home = Path(home or os.path.expanduser("~"))
+    parts = home.parts[1:]
+    if not home.is_absolute() or len(parts) < 2 or not all(part.isascii() for part in parts):
+        raise ValueError(f"Cannot scan for this home folder: {home}")
+    *above, name = parts
+    short = re.sub(r"[ .]", "", name)[:6]
+    # Only the one slash in front of the first folder: a leading + takes forever on a long row of slashes.
+    slash = r"(?:[\\/]|%5C|%2F)"
+    pattern = slash + (slash + "+").join(re.escape(part) for part in above) + slash + "+(?:" + re.escape(name) + "|" + re.escape(short) + "~[0-9])"
+    return pattern + r"(?![a-z0-9_-])", [above[-1]]
+
+
+def use_rules(private_file, own_home=False):
+    """Build the matchers from the public rules plus `private_file` (None: public rules only) and own_home_rule()."""
     global RULE_SPECS, PRIVATE_RULES_LOADED, PRIVATE_RULES_FILE, RULES, ANY_RULE, ASCII_CANDIDATE, U16_CANDIDATE, UTF8_PREFIX, NEEDLES
     RULE_SPECS, PRIVATE_RULES_LOADED = load_rule_specs(private_file)
+    if own_home:
+        RULE_SPECS[OWN_HOME] = own_home_rule()
     PRIVATE_RULES_FILE = Path(private_file) if private_file is not None else None
     RULES = {name: re.compile(pattern, re.I) for name, (pattern, _) in RULE_SPECS.items()}
     ANY_RULE = re.compile("|".join(rx.pattern for rx in RULES.values()), re.I)
@@ -148,18 +171,137 @@ def strings(data):
             yield line
 
 
-def scan_files(files, allowlist):
+ARCHIVE_SUFFIXES = (".tar", ".tar.xz", ".tar.gz", ".tar.bz2")
+MAX_TAR_MEMBERS = 250_000
+MAX_TAR_MEMBER_BYTES = 512 * 1024 * 1024
+MAX_TAR_TOTAL_BYTES = 16 * 1024 * 1024 * 1024
+
+
+# The source bundle of a package built elsewhere (linux-x64): it holds the archives of its projects as they are, so what
+# is in those is scanned too, one level deep.
+PLATFORM_SOURCES = re.compile(r"ModAVD-[0-9.]+-[a-z0-9-]+-sources\.tar\.gz")
+# The macOS package, built elsewhere too, is a ZIP and is read like the tar.gz of the others. No other ZIP is: what is in
+# the Windows packages is scanned as files.
+PLATFORM_ZIP = re.compile(r"ModAVD-[0-9.]+-macos-[a-z0-9]+\.zip")
+
+
+def is_source_archive(name):
+    return name.endswith(ARCHIVE_SUFFIXES) or bool(PLATFORM_ZIP.fullmatch(name))
+
+
+def read_allowlist(allowlist):
     rules = json.loads(Path(allowlist).read_text(encoding="utf-8"))
-    allowed_keys = {(e["file_sha256"], e["rule"], e["string_sha256"]) for e in rules["exceptions"] if "file_sha256" in e}
-    allowed_paths = {(e["path"], e["rule"], e["string_sha256"]) for e in rules["exceptions"] if "path" in e}
+    return (
+        {(e["file_sha256"], e["rule"], e["string_sha256"]) for e in rules["exceptions"]
+         if "file_sha256" in e and "path" not in e},
+        {(e["path"], e["rule"], e["string_sha256"]) for e in rules["exceptions"]
+         if "path" in e and "file_sha256" not in e},
+        {(e["archive"], e["archive_sha256"], e["member"], e["member_sha256"], e["rule"])
+         for e in rules.get("immutable_archive_members", [])},
+        {(e["path"], e["file_sha256"], e["rule"], e["string_sha256"]) for e in rules["exceptions"]
+         if "path" in e and "file_sha256" in e},
+    )
+
+
+def allowed_exception(entry, rules, archive_name=None):
+    by_file, by_path, by_archive, by_path_and_file = rules
+    rule, string = entry["rule"], entry["string_sha256"]
+    # A combined entry may never grant either of its weaker matches on its own.
+    return ((entry["path"], entry["file_sha256"], rule, string) in by_path_and_file or
+            (entry["file_sha256"], rule, string) in by_file or
+            # Upstream files can name the home folder of a common account, but then in these very bytes only.
+            (rule != OWN_HOME and (entry["path"], rule, string) in by_path) or
+            (archive_name, entry.get("archive_sha256"), entry.get("archive_member"), entry["file_sha256"], rule) in by_archive)
+
+
+def safe_archive_members(archive):
+    """Yield only regular, bounded members from the tar stream; never follow links."""
+    seen = set()
+    total = 0
+    for count, member in enumerate(archive, 1):
+        if count > MAX_TAR_MEMBERS:
+            raise ValueError("Source archive has too many members")
+        name = member.name.removeprefix("./")
+        if member.isdir():
+            name = name.rstrip("/")
+            if name in ("", "."):
+                continue
+        parts = name.split("/")
+        if (not name or any(p in ("", ".", "..") for p in parts)
+                or chr(92) in name or ":" in name or any(ord(c) < 32 for c in name)):
+            raise ValueError("Unsafe source archive member path")
+        if member.isdir() or member.issym() or member.islnk():
+            continue
+        if not member.isfile() or member.issparse():
+            raise ValueError("Unsupported source archive member type")
+        if name in seen or not 0 <= member.size <= MAX_TAR_MEMBER_BYTES:
+            raise ValueError("Duplicate or oversized source archive member")
+        total += member.size
+        if total > MAX_TAR_TOTAL_BYTES:
+            raise ValueError("Uncompressed source archive size exceeds the scan limit")
+        seen.add(name)
+        with archive.extractfile(member) as data:
+            yield member.name, data.read()
+
+
+def safe_zip_members(archive):
+    """The same for a ZIP. A link in it is a file with the target as its content, which is read as well."""
+    seen = set()
+    total = 0
+    for count, info in enumerate(archive.infolist(), 1):
+        if count > MAX_TAR_MEMBERS:
+            raise ValueError("Package has too many members")
+        name = info.orig_filename
+        if (any(p in ("", ".", "..") for p in name.removesuffix("/").split("/"))
+                or chr(92) in name or ":" in name or any(ord(c) < 32 for c in name)):
+            raise ValueError("Unsafe package member path")
+        if info.is_dir():
+            continue
+        if name in seen or not 0 <= info.file_size <= MAX_TAR_MEMBER_BYTES:
+            raise ValueError("Duplicate or oversized package member")
+        total += info.file_size
+        if total > MAX_TAR_TOTAL_BYTES:
+            raise ValueError("Uncompressed package size exceeds the scan limit")
+        seen.add(name)
+        yield name, archive.read(info)
+
+
+def archive_members(stream, name):
+    if PLATFORM_ZIP.fullmatch(name):
+        with zipfile.ZipFile(stream) as source:
+            yield from safe_zip_members(source)
+    else:
+        with tarfile.open(fileobj=stream, mode="r|*") as source:
+            yield from safe_archive_members(source)
+
+
+def scan_files(files, allowlist):
+    rules = read_allowlist(allowlist)
+    names_with_archive_exceptions = {name for name, *_ in rules[2]}
     report = {"files_scanned": 0, "failures": [], "allowed": []}
-    def blob(name, data):
+    def archive(stream, name, shown, nested):
+        """The members of an archive called `name`, reported as `shown`!member."""
+        archive_sha = None
+        if name in names_with_archive_exceptions:
+            # Hash the original bytes of the same opened input before awarding
+            # any member exception. A modified or renamed archive is still scanned.
+            archive_sha = hashlib.file_digest(stream, "sha256").hexdigest()
+            stream.seek(0)
+        for member, data in archive_members(stream, name):
+            blob(shown + "!" + member, data, name, archive_sha, member)
+            if nested and member.endswith(ARCHIVE_SUFFIXES):
+                try:
+                    archive(io.BytesIO(data), member.rsplit("/", 1)[-1], shown + "!" + member, False)
+                except (tarfile.TarError, OSError, EOFError, ValueError) as exc:
+                    # Upstream tests carry broken archives. Its bytes as they are were scanned above.
+                    print(f"Not read as an archive: {shown}!{member}: {exc}", flush=True)
+    def blob(name, data, archive_name=None, archive_sha=None, archive_member=None):
         report["files_scanned"] += 1
         lower = data.lower()
         if not any(needle in lower for needle in NEEDLES):
             return
         file_sha = None
-        logical_path = name.split("!", 1)[-1]
+        logical_path = archive_member or name.split("!", 1)[-1]
         if logical_path.startswith("ModAVD-") and "/" in logical_path:
             logical_path = logical_path.split("/", 1)[1]
         seen = set()
@@ -176,7 +318,9 @@ def scan_files(files, allowlist):
                 if file_sha is None:
                     file_sha = hashlib.sha256(data).hexdigest()
                 entry = {"file": name, "path": logical_path, "rule": rule, "file_sha256": file_sha, "string_sha256": digest}
-                if (file_sha, rule, digest) in allowed_keys or (logical_path, rule, digest) in allowed_paths:
+                if archive_sha:
+                    entry.update(archive_sha256=archive_sha, archive_member=archive_member)
+                if allowed_exception(entry, rules, archive_name):
                     report["allowed"].append(entry)
                 else:
                     matches = list(rx.finditer(string))
@@ -184,12 +328,10 @@ def scan_files(files, allowlist):
                     report["failures"].append(entry)
     for path, name in files:
         path = Path(path)
-        if name.endswith((".tar.xz", ".tar.gz")):
+        if is_source_archive(name):
             print(f"Scanning source members: {name}", flush=True)
-            with tarfile.open(path, "r|*") as archive:
-                for member in archive:
-                    if member.isfile():
-                        blob(name + "!" + member.name, archive.extractfile(member).read())
+            with path.open("rb") as source:
+                archive(source, name, name, bool(PLATFORM_SOURCES.fullmatch(name)))
         else:
             blob(name, path.read_bytes())
     return report
